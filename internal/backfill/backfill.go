@@ -1,0 +1,422 @@
+package backfill
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"io"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"qmemory/internal/extract"
+	"qmemory/internal/ingest"
+	"qmemory/internal/store"
+)
+
+// Options configures historical conversation discovery and distillation.
+type Options struct {
+	ProjectFilter    string   // Optional: only process sessions matching this sanitized project slug
+	ExplicitFiles    []string // Optional: process specific JSONL transcript paths instead of auto-discovery
+	Limit            int      // Max LLM-processed sessions (0 = unlimited)
+	DryRun           bool     // Discover, normalize, and classify without calling LLM or mutating vault
+	IncludeSubagents bool     // Also ingest delegated child/subagent sessions (default false)
+	Out              io.Writer
+}
+
+// Report summarizes a backfill run.
+type Report struct {
+	ScannedFiles      int            `json:"scanned_files"`
+	SkippedSandbox    int            `json:"skipped_sandbox"`
+	SkippedSubagent   int            `json:"skipped_subagent"`
+	SkippedEmpty      int            `json:"skipped_empty"`
+	SkippedAlreadyIn  int            `json:"skipped_already_ingested"`
+	SkippedDuplicate  int            `json:"skipped_duplicate"`
+	MatchedProject    map[string]int `json:"matched_by_project"`
+	ProcessedSessions int            `json:"processed_sessions"`
+	CardsSaved        int            `json:"cards_saved"`
+	CardsSuperseded   int            `json:"cards_superseded"`
+	QuotesDropped     int            `json:"quotes_dropped"`
+	Errors            int            `json:"errors"`
+}
+
+type candidateSession struct {
+	path        string
+	project     string
+	sessionKey  string
+	contentHash string
+	rec         *ingest.SessionRecord
+}
+
+// DiscoverDefaultPaths finds historical Codex (WSL + Windows), Antigravity, and Claude JSONL transcripts.
+func DiscoverDefaultPaths() []string {
+	home, _ := os.UserHomeDir()
+	var roots []struct {
+		dir    string
+		filter func(path string, name string) bool
+	}
+
+	isRollout := func(_ string, name string) bool {
+		return strings.HasPrefix(name, "rollout-") && strings.HasSuffix(name, ".jsonl")
+	}
+	isClaude := func(_ string, name string) bool {
+		return strings.HasSuffix(name, ".jsonl")
+	}
+	isAgy := func(_ string, name string) bool {
+		return name == "transcript.jsonl"
+	}
+
+	if home != "" {
+		roots = append(roots,
+			struct {
+				dir    string
+				filter func(string, string) bool
+			}{filepath.Join(home, ".codex", "sessions"), isRollout},
+			struct {
+				dir    string
+				filter func(string, string) bool
+			}{filepath.Join(home, ".codex", "archived_sessions"), isRollout},
+			struct {
+				dir    string
+				filter func(string, string) bool
+			}{filepath.Join(home, ".claude", "projects"), isClaude},
+			struct {
+				dir    string
+				filter func(string, string) bool
+			}{filepath.Join(home, ".t3", "userdata", "providers", "antigravity"), isAgy},
+			struct {
+				dir    string
+				filter func(string, string) bool
+			}{filepath.Join(home, ".gemini"), isAgy},
+		)
+	}
+
+	// Windows mounted user profiles (/mnt/c/Users/*/.codex)
+	if winUsers, err := os.ReadDir("/mnt/c/Users"); err == nil {
+		for _, u := range winUsers {
+			if !u.IsDir() {
+				continue
+			}
+			base := filepath.Join("/mnt/c/Users", u.Name())
+			roots = append(roots,
+				struct {
+					dir    string
+					filter func(string, string) bool
+				}{filepath.Join(base, ".codex", "sessions"), isRollout},
+				struct {
+					dir    string
+					filter func(string, string) bool
+				}{filepath.Join(base, ".codex", "archived_sessions"), isRollout},
+			)
+		}
+	}
+
+	var paths []string
+	seen := make(map[string]bool)
+	for _, r := range roots {
+		if _, err := os.Stat(r.dir); err != nil {
+			continue
+		}
+		_ = filepath.WalkDir(r.dir, func(p string, d fs.DirEntry, walkErr error) error {
+			if walkErr != nil || d.IsDir() {
+				return nil
+			}
+			if r.filter(p, d.Name()) && !seen[p] {
+				seen[p] = true
+				paths = append(paths, p)
+			}
+			return nil
+		})
+	}
+	return paths
+}
+
+// Run executes discovery, normalization, chronological sorting, and 4-question distillation.
+func Run(ctx context.Context, vault *store.Vault, ext *extract.Extractor, opts Options) (*Report, error) {
+	rep := &Report{
+		MatchedProject: make(map[string]int),
+	}
+	logf := func(format string, args ...any) {
+		if opts.Out != nil {
+			_, _ = fmt.Fprintf(opts.Out, format+"\n", args...)
+		}
+	}
+
+	paths := opts.ExplicitFiles
+	if len(paths) == 0 {
+		paths = DiscoverDefaultPaths()
+	}
+	rep.ScannedFiles = len(paths)
+
+	filterSlug := ""
+	if strings.TrimSpace(opts.ProjectFilter) != "" {
+		filterSlug = store.SanitizeProjectSlug(opts.ProjectFilter)
+	}
+
+	var candidates []candidateSession
+	seenContentHash := make(map[string]bool)
+
+	for _, p := range paths {
+		if filterSlug != "" && fastSkipByFirstLineCWD(p, filterSlug) {
+			continue
+		}
+		rec, err := ingest.ParseTranscript(p)
+		if err != nil {
+			rep.Errors++
+			continue
+		}
+		if extract.ShouldPreSkip(rec) {
+			rep.SkippedEmpty++
+			continue
+		}
+		if rec.IsSubagent && !opts.IncludeSubagents {
+			rep.SkippedSubagent++
+			continue
+		}
+		// Skip Guardian internal auto-review micro-sessions
+		if len(rec.Turns) == 1 && strings.Contains(rec.Turns[0].UserText, "Guardian") && len([]rune(rec.Turns[0].FinalAnswer)) < 120 {
+			rep.SkippedEmpty++
+			continue
+		}
+
+		project := "personal"
+		if strings.TrimSpace(rec.CWD) != "" {
+			slug, _, skip := ingest.ResolveProject(rec.CWD)
+			if skip {
+				rep.SkippedSandbox++
+				continue
+			}
+			project = store.SanitizeProjectSlug(slug)
+		}
+
+		if filterSlug != "" && project != filterSlug {
+			continue
+		}
+
+		// Compute content hash over redacted turns for deduplication across parent/child or archived copies
+		h := hashSessionTurns(project, rec)
+		if seenContentHash[h] {
+			rep.SkippedDuplicate++
+			continue
+		}
+		seenContentHash[h] = true
+
+		if rec.StartedAt.IsZero() {
+			if st, statErr := os.Stat(p); statErr == nil {
+				rec.StartedAt = st.ModTime().UTC()
+			}
+		}
+
+		sKey := fmt.Sprintf("%s:%s", rec.Source, rec.SessionID)
+		if !opts.DryRun {
+			already, err := vault.IsSessionIngested(sKey, h)
+			if err == nil && already {
+				rep.SkippedAlreadyIn++
+				continue
+			}
+		}
+
+		rep.MatchedProject[project]++
+		candidates = append(candidates, candidateSession{
+			path:        p,
+			project:     project,
+			sessionKey:  sKey,
+			contentHash: h,
+			rec:         rec,
+		})
+	}
+
+	// Strictly sort chronologically (oldest -> newest) so newer decisions naturally supersede older ones!
+	sort.SliceStable(candidates, func(i, j int) bool {
+		if !candidates[i].rec.StartedAt.Equal(candidates[j].rec.StartedAt) {
+			return candidates[i].rec.StartedAt.Before(candidates[j].rec.StartedAt)
+		}
+		return candidates[i].sessionKey < candidates[j].sessionKey
+	})
+
+	if opts.DryRun {
+		logf("[dry-run] 扫描=%d 有效待处理=%d 沙盒跳过=%d 子任务跳过=%d 空/琐碎跳过=%d 重复跳过=%d",
+			rep.ScannedFiles, len(candidates), rep.SkippedSandbox, rep.SkippedSubagent, rep.SkippedEmpty, rep.SkippedDuplicate)
+		return rep, nil
+	}
+
+	for _, cand := range candidates {
+		if opts.Limit > 0 && rep.ProcessedSessions >= opts.Limit {
+			break
+		}
+		if err := ctx.Err(); err != nil {
+			return rep, err
+		}
+
+		created, superseded, dropped, err := IngestSingleSession(ctx, vault, ext, cand.project, cand.path, cand.rec)
+		if err != nil {
+			rep.Errors++
+			logf("[warn] 提炼失败 %s (%s): %v", cand.sessionKey, cand.project, err)
+			continue
+		}
+		_ = vault.MarkSessionIngested(cand.sessionKey, cand.rec.Source, cand.project, cand.path, cand.contentHash, created)
+		rep.ProcessedSessions++
+		rep.CardsSaved += created
+		rep.CardsSuperseded += superseded
+		rep.QuotesDropped += dropped
+		logf("[%d] %s | %s (%s) -> 产出 %d 张卡 (替代旧卡 %d)",
+			rep.ProcessedSessions,
+			cand.rec.StartedAt.UTC().Format("2006-01-02 15:04"),
+			cand.project,
+			cand.sessionKey,
+			created,
+			superseded,
+		)
+	}
+
+	return rep, nil
+}
+
+// IngestSingleSession runs 4-question distillation on one parsed SessionRecord and writes resulting Markdown cards.
+func IngestSingleSession(ctx context.Context, vault *store.Vault, ext *extract.Extractor, project, filePath string, rec *ingest.SessionRecord) (saved int, superseded int, dropped int, err error) {
+	existing, err := vault.ActiveCards(project)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+
+	res, err := ext.Extract(ctx, project, rec, existing)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	dropped = res.DroppedQuote
+
+	ts := rec.StartedAt
+	if ts.IsZero() {
+		ts = time.Now().UTC()
+	}
+
+	if res.Brief != "" {
+		_ = vault.AppendRecentBrief(project, store.RecentBrief{
+			SessionID: rec.SessionID,
+			Source:    rec.Source,
+			Timestamp: ts.UTC().Format(time.RFC3339),
+			Summary:   res.Brief,
+		})
+	}
+
+	if res.Action != "save" || len(res.Items) == 0 {
+		return 0, 0, dropped, nil
+	}
+
+	sourceTag := fmt.Sprintf("%s:%s", rec.Source, shortenID(rec.SessionID))
+	for _, it := range res.Items {
+		targetProj := project
+		if strings.EqualFold(it.Scope, "personal") {
+			targetProj = "personal"
+		}
+		isSupersede := strings.EqualFold(it.Mode, "supersede")
+		card := store.Card{
+			Project:    targetProj,
+			TopicKey:   it.TopicKey,
+			Type:       store.NormalizeCardType(it.Type),
+			Maturity:   store.NormalizeMaturity(it.Maturity),
+			Title:      it.Title,
+			ValidFrom:  ts.UTC().Format("2006-01-02"),
+			Tags:       it.Tags,
+			Sources:    []string{sourceTag},
+			Conclusion: it.Conclusion,
+			Reason:     it.Reason,
+			Excluded:   it.Excluded,
+			Quote:      it.Quote,
+		}
+		written, upErr := vault.UpsertCard(card, isSupersede, ts)
+		if upErr != nil {
+			return saved, superseded, dropped, upErr
+		}
+		saved++
+		if written.Supersedes != "" && isSupersede {
+			superseded++
+		}
+	}
+	return saved, superseded, dropped, nil
+}
+
+func hashSessionTurns(project string, rec *ingest.SessionRecord) string {
+	h := sha256.New()
+	_, _ = io.WriteString(h, project+"\n")
+	for _, t := range rec.Turns {
+		_, _ = io.WriteString(h, strings.TrimSpace(t.UserText)+"\n---\n"+strings.TrimSpace(t.FinalAnswer)+"\n===\n")
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func shortenID(id string) string {
+	id = strings.TrimSpace(id)
+	if len(id) > 12 {
+		return id[:12]
+	}
+	return id
+}
+
+// fastSkipByFirstLineCWD inspects only the first 4 KiB of Codex rollout files
+// so `--project <slug>` avoids reading multi-megabyte unrelated files over /mnt/c.
+func fastSkipByFirstLineCWD(path, wantSlug string) bool {
+	if !strings.HasPrefix(filepath.Base(path), "rollout-") {
+		return false
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	buf := make([]byte, 4096)
+	n, _ := f.Read(buf)
+	if n <= 0 {
+		return false
+	}
+	firstLine := string(buf[:n])
+	if nl := strings.IndexByte(firstLine, '\n'); nl >= 0 {
+		firstLine = firstLine[:nl]
+	}
+	if !strings.Contains(firstLine, `"session_meta"`) {
+		return false
+	}
+	idx := strings.Index(firstLine, `"cwd":"`)
+	if idx < 0 {
+		return false
+	}
+	rest := firstLine[idx+len(`"cwd":"`):]
+	// Find closing quote accounting for escaped backslashes/quotes
+	var raw strings.Builder
+	escaped := false
+	foundEnd := false
+	for i := 0; i < len(rest); i++ {
+		ch := rest[i]
+		if escaped {
+			if ch == '\\' || ch == '"' || ch == '/' {
+				raw.WriteByte(ch)
+			} else {
+				raw.WriteByte('\\')
+				raw.WriteByte(ch)
+			}
+			escaped = false
+			continue
+		}
+		if ch == '\\' {
+			escaped = true
+			continue
+		}
+		if ch == '"' {
+			foundEnd = true
+			break
+		}
+		raw.WriteByte(ch)
+	}
+	if !foundEnd || raw.Len() == 0 {
+		return false
+	}
+	slug, _, skip := ingest.ResolveProject(raw.String())
+	if skip {
+		return true
+	}
+	return store.SanitizeProjectSlug(slug) != wantSlug
+}

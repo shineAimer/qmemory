@@ -1,0 +1,1197 @@
+package store
+
+import (
+	"bufio"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	_ "github.com/mattn/go-sqlite3"
+)
+
+var (
+	ErrNotFound     = errors.New("card not found in authorized scope")
+	ErrAccessDenied = errors.New("project scope access denied")
+)
+
+// SearchHit is an L2 progressive-disclosure result (~60 tokens per hit).
+type SearchHit struct {
+	ID         string       `json:"id"`
+	Project    string       `json:"project"`
+	TopicKey   string       `json:"topic_key"`
+	Type       CardType     `json:"type"`
+	Status     CardStatus   `json:"status"`
+	Maturity   CardMaturity `json:"maturity"`
+	Title      string       `json:"title"`
+	Heading    string       `json:"heading,omitempty"`
+	Snippet    string       `json:"snippet"`
+	UpdatedAt  string       `json:"updated_at"`
+	Score      float64      `json:"score"`
+	Superseded string       `json:"superseded_by,omitempty"`
+}
+
+// RecentBrief captures a 1-line recent session summary to bridge extraction lag.
+type RecentBrief struct {
+	SessionID string `json:"session_id"`
+	Source    string `json:"source"`
+	Timestamp string `json:"timestamp"`
+	Summary   string `json:"summary"`
+}
+
+// SearchResponse bundles L2 card hits with recent session activity briefs.
+type SearchResponse struct {
+	Scope          []string      `json:"scope"`
+	Query          string        `json:"query"`
+	Hits           []SearchHit   `json:"hits"`
+	RecentActivity []RecentBrief `json:"recent_activity,omitempty"`
+}
+
+// ReadResult bundles an L3 full Markdown card and optional superseded history chain.
+type ReadResult struct {
+	ID       string   `json:"id"`
+	Project  string   `json:"project"`
+	Status   string   `json:"status"`
+	FilePath string   `json:"file_path"`
+	Markdown string   `json:"markdown"`
+	History  []string `json:"history,omitempty"`
+}
+
+// ProjectStat summarizes cards per project for `qmemory status`.
+type ProjectStat struct {
+	Project    string `json:"project"`
+	Active     int    `json:"active"`
+	Superseded int    `json:"superseded"`
+}
+
+// Vault manages plain-text Markdown knowledge files and the derived SQLite FTS5 index.
+type Vault struct {
+	mu       sync.Mutex
+	root     string
+	dbPath   string
+	db       *sql.DB
+	lockFile *os.File
+}
+
+// DefaultVaultRoot returns ~/.local/share/qmemory/vault unless QMEMORY_HOME is set.
+func DefaultVaultRoot() (string, error) {
+	if env := strings.TrimSpace(os.Getenv("QMEMORY_HOME")); env != "" {
+		return filepath.Abs(env)
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(home, ".local", "share", "qmemory", "vault"), nil
+}
+
+// OpenVault initializes or opens a Markdown + SQLite FTS5 vault at root.
+func OpenVault(root string) (*Vault, error) {
+	absRoot, err := filepath.Abs(root)
+	if err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(filepath.Join(absRoot, "personal", "cards"), 0o700); err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(filepath.Join(absRoot, "personal", "archive"), 0o700); err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(filepath.Join(absRoot, "projects"), 0o700); err != nil {
+		return nil, err
+	}
+
+	lockPath := filepath.Join(absRoot, ".vault.lock")
+	lf, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, fmt.Errorf("open vault lock: %w", err)
+	}
+
+	dbPath := filepath.Join(absRoot, "index.sqlite")
+	dsn := fmt.Sprintf("file:%s?_busy_timeout=5000&_journal_mode=WAL&_foreign_keys=on&_txlock=immediate", filepath.ToSlash(dbPath))
+	db, err := sql.Open("sqlite3", dsn)
+	if err != nil {
+		_ = lf.Close()
+		return nil, fmt.Errorf("open sqlite: %w", err)
+	}
+	db.SetMaxOpenConns(1)
+
+	v := &Vault{
+		root:     absRoot,
+		dbPath:   dbPath,
+		db:       db,
+		lockFile: lf,
+	}
+	if err := v.initSchema(); err != nil {
+		_ = db.Close()
+		_ = lf.Close()
+		return nil, err
+	}
+	return v, nil
+}
+
+func (v *Vault) Root() string { return v.root }
+
+func (v *Vault) Close() error {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	var firstErr error
+	if v.db != nil {
+		if err := v.db.Close(); err != nil {
+			firstErr = err
+		}
+	}
+	if v.lockFile != nil {
+		if err := v.lockFile.Close(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
+func (v *Vault) lockProcess() error {
+	if v.lockFile == nil {
+		return nil
+	}
+	return syscall.Flock(int(v.lockFile.Fd()), syscall.LOCK_EX)
+}
+
+func (v *Vault) unlockProcess() {
+	if v.lockFile != nil {
+		_ = syscall.Flock(int(v.lockFile.Fd()), syscall.LOCK_UN)
+	}
+}
+
+func (v *Vault) initSchema() error {
+	schema := `
+CREATE TABLE IF NOT EXISTS cards (
+	id TEXT PRIMARY KEY,
+	project TEXT NOT NULL,
+	topic_key TEXT NOT NULL,
+	type TEXT NOT NULL,
+	status TEXT NOT NULL,
+	maturity TEXT NOT NULL,
+	title TEXT NOT NULL,
+	summary TEXT NOT NULL,
+	valid_from TEXT NOT NULL DEFAULT '',
+	valid_until TEXT NOT NULL DEFAULT '',
+	supersedes TEXT NOT NULL DEFAULT '',
+	superseded_by TEXT NOT NULL DEFAULT '',
+	updated_at TEXT NOT NULL,
+	rel_path TEXT NOT NULL UNIQUE,
+	mtime_ns INTEGER NOT NULL,
+	file_size INTEGER NOT NULL,
+	sha256 TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_cards_project_status ON cards(project, status);
+CREATE INDEX IF NOT EXISTS idx_cards_project_topic ON cards(project, topic_key, status);
+
+CREATE TABLE IF NOT EXISTS chunks (
+	chunk_id INTEGER PRIMARY KEY AUTOINCREMENT,
+	card_id TEXT NOT NULL REFERENCES cards(id) ON DELETE CASCADE,
+	project TEXT NOT NULL,
+	status TEXT NOT NULL,
+	heading TEXT NOT NULL,
+	content TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_chunks_card ON chunks(card_id);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
+	title_tokens,
+	body_tokens,
+	tokenize='unicode61'
+);
+
+CREATE TABLE IF NOT EXISTS ingested_sessions (
+	session_key TEXT PRIMARY KEY,
+	source TEXT NOT NULL,
+	project TEXT NOT NULL,
+	file_path TEXT NOT NULL,
+	content_hash TEXT NOT NULL,
+	cards_created INTEGER NOT NULL DEFAULT 0,
+	processed_at TEXT NOT NULL
+);
+`
+	if _, err := v.db.Exec(schema); err != nil {
+		return fmt.Errorf("init sqlite schema (ensure built with -tags sqlite_fts5): %w", err)
+	}
+	return nil
+}
+
+// SanitizeProjectSlug enforces safe lowercase directory names and blocks traversal.
+func SanitizeProjectSlug(slug string) string {
+	s := strings.ToLower(strings.TrimSpace(slug))
+	s = strings.ReplaceAll(s, "\\", "-")
+	s = strings.ReplaceAll(s, "/", "-")
+	s = strings.ReplaceAll(s, "..", "")
+	s = nonSlugRe.ReplaceAllString(s, "-")
+	s = strings.Trim(s, "-.")
+	if s == "" {
+		return "personal"
+	}
+	return s
+}
+
+func (v *Vault) projectBaseDir(project string) string {
+	p := SanitizeProjectSlug(project)
+	if p == "personal" {
+		return filepath.Join(v.root, "personal")
+	}
+	return filepath.Join(v.root, "projects", p)
+}
+
+// Sync reconciles all Markdown files on disk with index.sqlite (human edits, manual additions, deletions)
+// and refreshes INDEX.md for any touched project.
+func (v *Vault) Sync() (changed int, err error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return v.syncLocked()
+}
+
+// RebuildIndex clears derived card/chunk FTS tables (preserving ingested_sessions ledger)
+// and re-indexes all Markdown files from disk.
+func (v *Vault) RebuildIndex() (int, error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if err := v.lockProcess(); err != nil {
+		return 0, err
+	}
+	defer v.unlockProcess()
+	for _, stmt := range []string{
+		`DELETE FROM chunks_fts`,
+		`DELETE FROM chunks`,
+		`DELETE FROM cards`,
+	} {
+		if _, err := v.db.Exec(stmt); err != nil {
+			return 0, err
+		}
+	}
+	return v.syncNoFlock()
+}
+
+type diskCardMeta struct {
+	absPath string
+	relPath string
+	project string
+	inArch  bool
+	mtimeNS int64
+	size    int64
+}
+
+func (v *Vault) syncLocked() (int, error) {
+	if err := v.lockProcess(); err != nil {
+		return 0, err
+	}
+	defer v.unlockProcess()
+	return v.syncNoFlock()
+}
+
+func (v *Vault) syncNoFlock() (int, error) {
+	var found []diskCardMeta
+
+	collectProject := func(project, baseDir string) error {
+		for _, sub := range []struct {
+			name string
+			arch bool
+		}{
+			{"cards", false},
+			{"archive", true},
+		} {
+			dir := filepath.Join(baseDir, sub.name)
+			if st, err := os.Lstat(dir); err != nil || !st.IsDir() {
+				continue
+			}
+			err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, walkErr error) error {
+				if walkErr != nil {
+					return walkErr
+				}
+				if d.Type()&fs.ModeSymlink != 0 {
+					if d.IsDir() {
+						return filepath.SkipDir
+					}
+					return nil
+				}
+				if d.IsDir() || !strings.HasSuffix(strings.ToLower(d.Name()), ".md") {
+					return nil
+				}
+				info, err := os.Lstat(path)
+				if err != nil || !info.Mode().IsRegular() {
+					return nil
+				}
+				rel, err := filepath.Rel(v.root, path)
+				if err != nil || strings.HasPrefix(rel, "..") {
+					return nil
+				}
+				found = append(found, diskCardMeta{
+					absPath: path,
+					relPath: filepath.ToSlash(rel),
+					project: project,
+					inArch:  sub.arch,
+					mtimeNS: info.ModTime().UnixNano(),
+					size:    info.Size(),
+				})
+				return nil
+			})
+			if err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	if err := collectProject("personal", filepath.Join(v.root, "personal")); err != nil {
+		return 0, err
+	}
+	projRoot := filepath.Join(v.root, "projects")
+	entries, err := os.ReadDir(projRoot)
+	if err != nil && !os.IsNotExist(err) {
+		return 0, err
+	}
+	for _, e := range entries {
+		if e.IsDir() && e.Type()&fs.ModeSymlink == 0 {
+			pSlug := SanitizeProjectSlug(e.Name())
+			if err := collectProject(pSlug, filepath.Join(projRoot, e.Name())); err != nil {
+				return 0, err
+			}
+		}
+	}
+
+	// Open immediate write transaction BEFORE reading existing snapshot to eliminate cross-process TOCTOU window
+	tx, err := v.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer func() {
+		if err != nil {
+			_ = tx.Rollback()
+		}
+	}()
+
+	type dbMeta struct {
+		id      string
+		project string
+		mtimeNS int64
+		size    int64
+		sha256  string
+	}
+	existing := make(map[string]dbMeta)
+	rows, err := tx.Query(`SELECT id, project, rel_path, mtime_ns, file_size, sha256 FROM cards`)
+	if err != nil {
+		return 0, err
+	}
+	for rows.Next() {
+		var rel string
+		var m dbMeta
+		if err := rows.Scan(&m.id, &m.project, &rel, &m.mtimeNS, &m.size, &m.sha256); err != nil {
+			_ = rows.Close()
+			return 0, err
+		}
+		existing[rel] = m
+	}
+	_ = rows.Close()
+
+	seenRel := make(map[string]bool, len(found))
+	liveIDs := make(map[string]bool, len(found))
+	touchedProjects := make(map[string]bool)
+	changed := 0
+
+	for _, f := range found {
+		seenRel[f.relPath] = true
+		if ex, ok := existing[f.relPath]; ok && ex.mtimeNS == f.mtimeNS && ex.size == f.size {
+			liveIDs[ex.id] = true
+			continue
+		}
+		rawBytes, readErr := os.ReadFile(f.absPath)
+		if readErr != nil {
+			err = readErr
+			return 0, err
+		}
+		sum := sha256.Sum256(rawBytes)
+		hashHex := hex.EncodeToString(sum[:])
+
+		if ex, ok := existing[f.relPath]; ok && ex.sha256 == hashHex {
+			liveIDs[ex.id] = true
+			if _, execErr := tx.Exec(`UPDATE cards SET mtime_ns = ?, file_size = ? WHERE rel_path = ?`, f.mtimeNS, f.size, f.relPath); execErr != nil {
+				err = execErr
+				return 0, err
+			}
+			continue
+		}
+
+		fallbackID := strings.TrimSuffix(filepath.Base(f.absPath), filepath.Ext(f.absPath))
+		card := ParseCardMarkdown(string(rawBytes), fallbackID, f.project)
+		card.Project = f.project
+		if f.inArch {
+			card.Status = StatusSuperseded
+		}
+		if card.UpdatedAt == "" {
+			card.UpdatedAt = time.Unix(0, f.mtimeNS).UTC().Format(time.RFC3339)
+		}
+
+		if upsertErr := indexCardTx(tx, card, f.relPath, f.mtimeNS, f.size, hashHex); upsertErr != nil {
+			err = upsertErr
+			return 0, err
+		}
+		liveIDs[card.ID] = true
+		touchedProjects[f.project] = true
+		changed++
+	}
+
+	// Remove deleted files from index (do NOT delete IDs that moved to archive/ in this same pass!)
+	for rel, ex := range existing {
+		if !seenRel[rel] {
+			if !liveIDs[ex.id] {
+				if delErr := deleteCardByIDTx(tx, ex.id); delErr != nil {
+					err = delErr
+					return 0, err
+				}
+			}
+			touchedProjects[ex.project] = true
+			changed++
+		}
+	}
+
+	if err = tx.Commit(); err != nil {
+		return 0, err
+	}
+
+	for proj := range touchedProjects {
+		_ = v.writeProjectIndexLocked(proj)
+	}
+	return changed, nil
+}
+
+func deleteCardByIDTx(tx *sql.Tx, cardID string) error {
+	rows, err := tx.Query(`SELECT chunk_id FROM chunks WHERE card_id = ?`, cardID)
+	if err != nil {
+		return err
+	}
+	var chunkIDs []int64
+	for rows.Next() {
+		var cid int64
+		if err := rows.Scan(&cid); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		chunkIDs = append(chunkIDs, cid)
+	}
+	_ = rows.Close()
+
+	for _, cid := range chunkIDs {
+		if _, err := tx.Exec(`DELETE FROM chunks_fts WHERE rowid = ?`, cid); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.Exec(`DELETE FROM chunks WHERE card_id = ?`, cardID); err != nil {
+		return err
+	}
+	_, err = tx.Exec(`DELETE FROM cards WHERE id = ?`, cardID)
+	return err
+}
+
+func indexCardTx(tx *sql.Tx, c *Card, relPath string, mtimeNS, size int64, sha string) error {
+	// Clean any old row sharing ID or rel_path
+	var oldIDs []string
+	rows, err := tx.Query(`SELECT id FROM cards WHERE id = ? OR rel_path = ?`, c.ID, relPath)
+	if err != nil {
+		return err
+	}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err == nil {
+			oldIDs = append(oldIDs, id)
+		}
+	}
+	_ = rows.Close()
+	for _, id := range oldIDs {
+		if err := deleteCardByIDTx(tx, id); err != nil {
+			return err
+		}
+	}
+
+	_, err = tx.Exec(`
+INSERT INTO cards (
+	id, project, topic_key, type, status, maturity, title, summary,
+	valid_from, valid_until, supersedes, superseded_by, updated_at,
+	rel_path, mtime_ns, file_size, sha256
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		c.ID, c.Project, c.TopicKey, string(c.Type), string(c.Status), string(c.Maturity),
+		c.Title, c.SummaryLine(), c.ValidFrom, c.ValidUntil, c.Supersedes, c.SupersededBy,
+		c.UpdatedAt, relPath, mtimeNS, size, sha,
+	)
+	if err != nil {
+		return err
+	}
+
+	titleTokens := TokenizeForFTS(c.Title + " " + c.TopicKey + " " + strings.Join(c.Tags, " ") + " " + c.ID)
+	chunks := SplitMarkdownChunks(c.Title, c.RawBody)
+	if len(chunks) == 0 {
+		chunks = []HeadingChunk{{Heading: c.Title, Content: c.SummaryLine()}}
+	}
+	for _, ch := range chunks {
+		res, err := tx.Exec(`INSERT INTO chunks (card_id, project, status, heading, content) VALUES (?, ?, ?, ?, ?)`,
+			c.ID, c.Project, string(c.Status), ch.Heading, ch.Content)
+		if err != nil {
+			return err
+		}
+		rowid, err := res.LastInsertId()
+		if err != nil {
+			return err
+		}
+		bodyTokens := TokenizeForFTS(ch.Heading + " " + ch.Content)
+		if _, err := tx.Exec(`INSERT INTO chunks_fts (rowid, title_tokens, body_tokens) VALUES (?, ?, ?)`,
+			rowid, titleTokens, bodyTokens); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ActiveCards returns active cards for a single project ordered by updated_at desc.
+func (v *Vault) ActiveCards(project string) ([]Card, error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return v.activeCardsLocked(SanitizeProjectSlug(project))
+}
+
+func (v *Vault) activeCardsLocked(project string) ([]Card, error) {
+	rows, err := v.db.Query(`
+SELECT id, project, topic_key, type, status, maturity, title, summary, valid_from, updated_at, rel_path
+FROM cards
+WHERE project = ? AND status = 'active'
+ORDER BY updated_at DESC, id ASC`, project)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Card
+	for rows.Next() {
+		var c Card
+		var ct, st, mat, summary, rel string
+		if err := rows.Scan(&c.ID, &c.Project, &c.TopicKey, &ct, &st, &mat, &c.Title, &summary, &c.ValidFrom, &c.UpdatedAt, &rel); err != nil {
+			return nil, err
+		}
+		c.Type = CardType(ct)
+		c.Status = CardStatus(st)
+		c.Maturity = CardMaturity(mat)
+		c.Conclusion = summary
+		c.FilePath = filepath.Join(v.root, filepath.FromSlash(rel))
+		out = append(out, c)
+	}
+	return out, rows.Err()
+}
+
+// UpsertCard writes or evolves a Markdown card by `(project, topic_key)`:
+//   - If supersede == true and an active card shares `(project, topic_key)`, the old card's Markdown body
+//     is preserved untouched in `archive/` (frontmatter updated to status: superseded), and a new card is created.
+//   - If supersede == false and an active card shares `(project, topic_key)`, the active card is updated in place,
+//     merging sources/tags and preserving maturity monotonic rank.
+func (v *Vault) UpsertCard(in Card, supersede bool, now time.Time) (*Card, error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if err := v.lockProcess(); err != nil {
+		return nil, err
+	}
+	defer v.unlockProcess()
+
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	in.Project = SanitizeProjectSlug(in.Project)
+	in.Type = NormalizeCardType(string(in.Type))
+	in.TopicKey = NormalizeTopicKey(in.TopicKey)
+	if in.TopicKey == "general" && strings.TrimSpace(in.Title) != "" {
+		in.TopicKey = NormalizeTopicKey(string(in.Type) + "/" + in.Title)
+	}
+	in.Maturity = NormalizeMaturity(string(in.Maturity))
+	in.Status = StatusActive
+	in.UpdatedAt = now.UTC().Format(time.RFC3339)
+	if in.ValidFrom == "" {
+		in.ValidFrom = now.UTC().Format("2006-01-02")
+	}
+
+	baseDir := v.projectBaseDir(in.Project)
+	cardsDir := filepath.Join(baseDir, "cards")
+	archDir := filepath.Join(baseDir, "archive")
+	if err := os.MkdirAll(cardsDir, 0o700); err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(archDir, 0o700); err != nil {
+		return nil, err
+	}
+
+	// Check existing active card with same topic_key
+	var existID, existRel string
+	err := v.db.QueryRow(`SELECT id, rel_path FROM cards WHERE project = ? AND topic_key = ? AND status = 'active' LIMIT 1`,
+		in.Project, in.TopicKey).Scan(&existID, &existRel)
+	hasExisting := err == nil
+
+	if hasExisting && !supersede {
+		oldAbs := filepath.Join(v.root, filepath.FromSlash(existRel))
+		if oldRaw, readErr := os.ReadFile(oldAbs); readErr == nil {
+			oldCard := ParseCardMarkdown(string(oldRaw), existID, in.Project)
+			in.ID = oldCard.ID
+			if oldCard.ValidFrom != "" {
+				in.ValidFrom = oldCard.ValidFrom
+			}
+			in.Supersedes = oldCard.Supersedes
+			in.Tags = mergeStrings(oldCard.Tags, in.Tags)
+			in.Sources = mergeStrings(oldCard.Sources, in.Sources)
+			if maturityRank(oldCard.Maturity) > maturityRank(in.Maturity) {
+				in.Maturity = oldCard.Maturity
+			}
+			if strings.TrimSpace(in.Excluded) == "" {
+				in.Excluded = oldCard.Excluded
+			}
+			if strings.TrimSpace(in.Quote) == "" {
+				in.Quote = oldCard.Quote
+			}
+			// Preserve human-added custom Markdown sections/notes across refine updates!
+			if strings.TrimSpace(in.ExtraBody) == "" {
+				in.ExtraBody = oldCard.ExtraBody
+			} else if strings.TrimSpace(oldCard.ExtraBody) != "" && !strings.Contains(in.ExtraBody, oldCard.ExtraBody) {
+				in.ExtraBody = oldCard.ExtraBody + "\n\n" + in.ExtraBody
+			}
+		} else {
+			in.ID = existID
+		}
+		md := FormatCardMarkdown(&in)
+		in.RawBody = ParseCardMarkdown(md, in.ID, in.Project).RawBody
+		targetAbs := oldAbs
+		if err := writeFileAtomic(targetAbs, []byte(md), 0o600); err != nil {
+			return nil, err
+		}
+		if _, err := v.syncNoFlock(); err != nil {
+			return nil, err
+		}
+		in.FilePath = targetAbs
+		return &in, nil
+	}
+
+	if in.ID == "" || (hasExisting && in.ID == existID) {
+		in.ID = GenerateCardID(in.Type, in.Project, in.TopicKey, now)
+	}
+
+	if hasExisting && supersede {
+		oldAbs := filepath.Join(v.root, filepath.FromSlash(existRel))
+		if oldRaw, readErr := os.ReadFile(oldAbs); readErr == nil {
+			oldCard := ParseCardMarkdown(string(oldRaw), existID, in.Project)
+			oldCard.Status = StatusSuperseded
+			oldCard.SupersededBy = in.ID
+			oldCard.ValidUntil = now.UTC().Format("2006-01-02")
+			oldCard.UpdatedAt = now.UTC().Format(time.RFC3339)
+			// Keep original RawBody untouched so zero historical nuance is lost!
+			oldCard.Conclusion = ""
+			archMD := FormatCardMarkdown(oldCard)
+			archPath := filepath.Join(archDir, filepath.Base(oldAbs))
+			if err := writeFileAtomic(archPath, []byte(archMD), 0o600); err != nil {
+				return nil, err
+			}
+			_ = os.Remove(oldAbs)
+		}
+		in.Supersedes = existID
+	}
+
+	md := FormatCardMarkdown(&in)
+	in.RawBody = ParseCardMarkdown(md, in.ID, in.Project).RawBody
+	targetAbs := filepath.Join(cardsDir, SafeFilename(in.ID, in.TopicKey))
+	if err := writeFileAtomic(targetAbs, []byte(md), 0o600); err != nil {
+		return nil, err
+	}
+	if _, err := v.syncNoFlock(); err != nil {
+		return nil, err
+	}
+	in.FilePath = targetAbs
+	return &in, nil
+}
+
+// writeProjectIndexLocked generates a compact `< 500 token` L1 INDEX.md for a project.
+func (v *Vault) writeProjectIndexLocked(project string) error {
+	cards, err := v.activeCardsLocked(project)
+	if err != nil {
+		return err
+	}
+	baseDir := v.projectBaseDir(project)
+	if err := os.MkdirAll(baseDir, 0o700); err != nil {
+		return err
+	}
+	indexPath := filepath.Join(baseDir, "INDEX.md")
+
+	var b strings.Builder
+	b.WriteString(fmt.Sprintf("# %s 知识索引 (自动维护，调用 memory_read 查看完整依据)\n\n", project))
+
+	// Section 1: Hard redlines (up to 6 top correction / rule cards)
+	var redlines []Card
+	var others []Card
+	for _, c := range cards {
+		if (c.Type == TypeCorrection || c.Type == TypeRule) && len(redlines) < 6 {
+			redlines = append(redlines, c)
+		} else {
+			others = append(others, c)
+		}
+	}
+
+	if len(redlines) > 0 {
+		b.WriteString("## 核心红线与纠正\n")
+		for _, r := range redlines {
+			b.WriteString(fmt.Sprintf("- [%s] %s：%s\n", r.ID, truncateRunes(r.Title, 28), truncateRunes(r.Conclusion, 55)))
+		}
+		b.WriteString("\n")
+	}
+
+	// Section 2: Active card directory landmarks (capped to keep total file < ~1500 chars / <500 tokens)
+	b.WriteString("## 活跃知识卡路标\n")
+	if len(cards) == 0 {
+		b.WriteString("- (暂无已提炼卡片)\n")
+	} else {
+		shown := 0
+		all := append(others, redlines...)
+		// Sort by updated_at desc
+		sort.SliceStable(all, func(i, j int) bool {
+			return all[i].UpdatedAt > all[j].UpdatedAt
+		})
+		// Show non-redline cards first, cap total file size at 1400 runes (~420 tokens)
+		for _, c := range others {
+			line := fmt.Sprintf("- [%s] (%s/%s) %s\n", c.ID, c.Type, c.Maturity, truncateRunes(c.Title, 42))
+			if len([]rune(b.String()))+len([]rune(line)) > 1400 {
+				b.WriteString(fmt.Sprintf("- …其余 %d 张卡请通过 `memory_search` 按关键词检索\n", len(others)-shown))
+				break
+			}
+			b.WriteString(line)
+			shown++
+		}
+		if shown == 0 && len(redlines) > 0 {
+			b.WriteString("- 详见上方核心红线；更多历史通过 `memory_search` 检索\n")
+		}
+	}
+
+	return writeFileAtomic(indexPath, []byte(b.String()), 0o600)
+}
+
+// Search executes an FTS5 BM25 search strictly restricted to `allowedProjects` (e.g. [cwdProject, "personal"]).
+func (v *Vault) Search(allowedProjects []string, query string, limit int, includeArchived bool) (*SearchResponse, error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+
+	if _, err := v.syncLocked(); err != nil {
+		return nil, err
+	}
+
+	scope := sanitizeScope(allowedProjects)
+	if len(scope) == 0 {
+		return nil, ErrAccessDenied
+	}
+	if limit <= 0 {
+		limit = 8
+	}
+	if limit > 25 {
+		limit = 25
+	}
+
+	resp := &SearchResponse{
+		Scope: scope,
+		Query: query,
+	}
+
+	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(scope)), ",")
+	var args []any
+
+	ftsExpr := TokenizeQueryForFTS(query)
+	if ftsExpr == "" {
+		// Empty query: return most recently updated cards in scope
+		statusClause := "AND status = 'active'"
+		if includeArchived {
+			statusClause = ""
+		}
+		sqlStr := fmt.Sprintf(`
+SELECT id, project, topic_key, type, status, maturity, title, summary, updated_at, superseded_by
+FROM cards
+WHERE project IN (%s) %s
+ORDER BY CASE WHEN project = ? THEN 0 ELSE 1 END, updated_at DESC
+LIMIT ?`, placeholders, statusClause)
+		for _, p := range scope {
+			args = append(args, p)
+		}
+		args = append(args, scope[0], limit)
+		rows, err := v.db.Query(sqlStr, args...)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var h SearchHit
+			var ct, st, mat string
+			if err := rows.Scan(&h.ID, &h.Project, &h.TopicKey, &ct, &st, &mat, &h.Title, &h.Snippet, &h.UpdatedAt, &h.Superseded); err != nil {
+				return nil, err
+			}
+			h.Type = CardType(ct)
+			h.Status = CardStatus(st)
+			h.Maturity = CardMaturity(mat)
+			resp.Hits = append(resp.Hits, h)
+		}
+	} else {
+		statusClause := "AND c.status = 'active'"
+		if includeArchived {
+			statusClause = ""
+		}
+		sqlStr := fmt.Sprintf(`
+SELECT c.id, c.project, c.topic_key, c.type, c.status, c.maturity, c.title,
+       ch.heading, ch.content, c.updated_at, c.superseded_by,
+       bm25(chunks_fts, 3.0, 1.0) AS rank_score
+FROM chunks_fts
+JOIN chunks ch ON ch.chunk_id = chunks_fts.rowid
+JOIN cards c ON c.id = ch.card_id
+WHERE chunks_fts MATCH ? AND c.project IN (%s) %s
+ORDER BY rank_score ASC, c.updated_at DESC
+LIMIT ?`, placeholders, statusClause)
+		args = append(args, ftsExpr)
+		for _, p := range scope {
+			args = append(args, p)
+		}
+		args = append(args, limit*3)
+
+		rows, err := v.db.Query(sqlStr, args...)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+		seenCard := make(map[string]bool)
+		for rows.Next() {
+			var h SearchHit
+			var ct, st, mat, content string
+			var rawRank float64
+			if err := rows.Scan(&h.ID, &h.Project, &h.TopicKey, &ct, &st, &mat, &h.Title,
+				&h.Heading, &content, &h.UpdatedAt, &h.Superseded, &rawRank); err != nil {
+				return nil, err
+			}
+			if seenCard[h.ID] {
+				continue
+			}
+			seenCard[h.ID] = true
+			h.Type = CardType(ct)
+			h.Status = CardStatus(st)
+			h.Maturity = CardMaturity(mat)
+			h.Snippet = truncateRunes(singleLine(content), 130)
+			h.Score = -rawRank
+			resp.Hits = append(resp.Hits, h)
+			if len(resp.Hits) >= limit {
+				break
+			}
+		}
+	}
+
+	// Attach up to 3 latest recent briefs from primary scoped project to prevent lag blind spots
+	resp.RecentActivity = v.readRecentBriefsLocked(scope[0], 3)
+	return resp, nil
+}
+
+// ReadCard returns L3 full Markdown content strictly scoped to `allowedProjects`.
+func (v *Vault) ReadCard(allowedProjects []string, cardID string, includeHistory bool) (*ReadResult, error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+
+	if _, err := v.syncLocked(); err != nil {
+		return nil, err
+	}
+
+	scope := sanitizeScope(allowedProjects)
+	if len(scope) == 0 {
+		return nil, ErrAccessDenied
+	}
+	cardID = strings.TrimSpace(cardID)
+	if cardID == "" {
+		return nil, ErrNotFound
+	}
+
+	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(scope)), ",")
+	var args []any
+	args = append(args, cardID)
+	for _, p := range scope {
+		args = append(args, p)
+	}
+
+	var project, status, relPath, supersedes string
+	err := v.db.QueryRow(fmt.Sprintf(`
+SELECT project, status, rel_path, supersedes
+FROM cards
+WHERE id = ? AND project IN (%s)`, placeholders), args...).Scan(&project, &status, &relPath, &supersedes)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	absPath, err := v.safeJoinLocked(relPath)
+	if err != nil {
+		return nil, err
+	}
+	raw, err := os.ReadFile(absPath)
+	if err != nil {
+		return nil, err
+	}
+
+	res := &ReadResult{
+		ID:       cardID,
+		Project:  project,
+		Status:   status,
+		FilePath: absPath,
+		Markdown: string(raw),
+	}
+
+	// Traverse `supersedes` chain within same project if includeHistory is true
+	if includeHistory && supersedes != "" {
+		visited := map[string]bool{cardID: true}
+		cur := supersedes
+		for cur != "" && !visited[cur] && len(res.History) < 10 {
+			visited[cur] = true
+			var prevRel, prevSup string
+			qErr := v.db.QueryRow(`SELECT rel_path, supersedes FROM cards WHERE id = ? AND project = ?`,
+				cur, project).Scan(&prevRel, &prevSup)
+			if qErr != nil {
+				break
+			}
+			prevAbs, pErr := v.safeJoinLocked(prevRel)
+			if pErr != nil {
+				break
+			}
+			if prevRaw, rErr := os.ReadFile(prevAbs); rErr == nil {
+				res.History = append(res.History, string(prevRaw))
+			}
+			cur = prevSup
+		}
+	}
+	return res, nil
+}
+
+func (v *Vault) safeJoinLocked(relPath string) (string, error) {
+	abs := filepath.Clean(filepath.Join(v.root, filepath.FromSlash(relPath)))
+	rel, err := filepath.Rel(v.root, abs)
+	if err != nil || strings.HasPrefix(rel, "..") {
+		return "", ErrAccessDenied
+	}
+	st, err := os.Lstat(abs)
+	if err != nil {
+		return "", err
+	}
+	if st.Mode()&os.ModeSymlink != 0 || !st.Mode().IsRegular() {
+		return "", ErrAccessDenied
+	}
+	realRoot, err := filepath.EvalSymlinks(v.root)
+	if err != nil {
+		return "", ErrAccessDenied
+	}
+	realAbs, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		return "", ErrAccessDenied
+	}
+	realRel, err := filepath.Rel(realRoot, realAbs)
+	if err != nil || strings.HasPrefix(realRel, "..") {
+		return "", ErrAccessDenied
+	}
+	return realAbs, nil
+}
+
+// AppendRecentBrief records a 1-line recent activity item (capped to last 15 lines) to bridge extraction lag.
+func (v *Vault) AppendRecentBrief(project string, brief RecentBrief) error {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+
+	project = SanitizeProjectSlug(project)
+	baseDir := v.projectBaseDir(project)
+	if err := os.MkdirAll(baseDir, 0o700); err != nil {
+		return err
+	}
+	p := filepath.Join(baseDir, "recent.jsonl")
+	existing := v.readRecentBriefsLocked(project, 20)
+	// Deduplicate by session_id + summary
+	var filtered []RecentBrief
+	for _, e := range existing {
+		if e.SessionID == brief.SessionID && e.Summary == brief.Summary {
+			continue
+		}
+		filtered = append(filtered, e)
+	}
+	filtered = append(filtered, brief)
+	if len(filtered) > 15 {
+		filtered = filtered[len(filtered)-15:]
+	}
+	var b strings.Builder
+	for _, item := range filtered {
+		line, err := json.Marshal(item)
+		if err == nil {
+			b.Write(line)
+			b.WriteByte('\n')
+		}
+	}
+	return writeFileAtomic(p, []byte(b.String()), 0o600)
+}
+
+func (v *Vault) readRecentBriefsLocked(project string, limit int) []RecentBrief {
+	p := filepath.Join(v.projectBaseDir(SanitizeProjectSlug(project)), "recent.jsonl")
+	f, err := os.Open(p)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+
+	var all []RecentBrief
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		var item RecentBrief
+		if json.Unmarshal(sc.Bytes(), &item) == nil && item.Summary != "" {
+			all = append(all, item)
+		}
+	}
+	if len(all) > limit {
+		all = all[len(all)-limit:]
+	}
+	// Newest first
+	for i, j := 0, len(all)-1; i < j; i, j = i+1, j-1 {
+		all[i], all[j] = all[j], all[i]
+	}
+	return all
+}
+
+// IsSessionIngested checks if a transcript with the exact contentHash was already processed.
+func (v *Vault) IsSessionIngested(sessionKey, contentHash string) (bool, error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	var oldHash string
+	err := v.db.QueryRow(`SELECT content_hash FROM ingested_sessions WHERE session_key = ?`, sessionKey).Scan(&oldHash)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return oldHash == contentHash, nil
+}
+
+// MarkSessionIngested records a processed session in the idempotent backfill ledger.
+func (v *Vault) MarkSessionIngested(sessionKey, source, project, filePath, contentHash string, cardsCreated int) error {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	_, err := v.db.Exec(`
+INSERT INTO ingested_sessions (session_key, source, project, file_path, content_hash, cards_created, processed_at)
+VALUES (?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(session_key) DO UPDATE SET
+	content_hash = excluded.content_hash,
+	cards_created = cards_created + excluded.cards_created,
+	processed_at = excluded.processed_at`,
+		sessionKey, source, SanitizeProjectSlug(project), filePath, contentHash, cardsCreated, time.Now().UTC().Format(time.RFC3339))
+	return err
+}
+
+// Stats returns per-project active/superseded card counts and total ingested session count.
+func (v *Vault) Stats() ([]ProjectStat, int, error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if _, err := v.syncLocked(); err != nil {
+		return nil, 0, err
+	}
+	rows, err := v.db.Query(`
+SELECT project,
+       SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END) AS active_cnt,
+       SUM(CASE WHEN status != 'active' THEN 1 ELSE 0 END) AS sup_cnt
+FROM cards
+GROUP BY project
+ORDER BY project ASC`)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+	var stats []ProjectStat
+	for rows.Next() {
+		var s ProjectStat
+		if err := rows.Scan(&s.Project, &s.Active, &s.Superseded); err != nil {
+			return nil, 0, err
+		}
+		stats = append(stats, s)
+	}
+	var sessions int
+	_ = v.db.QueryRow(`SELECT COUNT(*) FROM ingested_sessions`).Scan(&sessions)
+	return stats, sessions, nil
+}
+
+func sanitizeScope(projects []string) []string {
+	var out []string
+	seen := make(map[string]bool)
+	for _, p := range projects {
+		s := SanitizeProjectSlug(p)
+		if s != "" && !seen[s] {
+			seen[s] = true
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func mergeStrings(a, b []string) []string {
+	var out []string
+	seen := make(map[string]bool)
+	for _, list := range [][]string{a, b} {
+		for _, s := range list {
+			s = strings.TrimSpace(s)
+			if s != "" && !seen[s] {
+				seen[s] = true
+				out = append(out, s)
+			}
+		}
+	}
+	return out
+}
+
+func maturityRank(m CardMaturity) int {
+	switch m {
+	case MaturityVerified:
+		return 4
+	case MaturityImplemented:
+		return 3
+	case MaturityConfirmed:
+		return 2
+	default:
+		return 1
+	}
+}
+
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".tmp-qmem-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}

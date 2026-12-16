@@ -1,0 +1,342 @@
+package store
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+func TestVaultLifecycleIsolationAndSync(t *testing.T) {
+	dir := t.TempDir()
+	v, err := OpenVault(dir)
+	if err != nil {
+		t.Fatalf("OpenVault: %v", err)
+	}
+	defer v.Close()
+
+	t1 := time.Date(2026, 12, 16, 1, 0, 0, 0, time.UTC)
+	c1, err := v.UpsertCard(Card{
+		Project:    "venue-booking",
+		TopicKey:   "payment/stored-card",
+		Type:       TypeRule,
+		Maturity:   MaturityConfirmed,
+		Title:      "储值卡余额不足处理规则 V1",
+		Conclusion: "储值卡余额不足6元时允许自动组合微信支付",
+		Reason:     "早期测试规则",
+		Quote:      "储值卡余额不足6元时允许自动组合微信支付",
+		Tags:       []string{"storedCard", "409"},
+		Sources:    []string{"codex:s1"},
+	}, false, t1)
+	if err != nil {
+		t.Fatalf("UpsertCard v1: %v", err)
+	}
+
+	// Write a card in another project (locker-service) to verify hard project isolation
+	other, err := v.UpsertCard(Card{
+		Project:    "locker-service",
+		TopicKey:   "cabinet/terminology",
+		Type:       TypeCorrection,
+		Maturity:   MaturityConfirmed,
+		Title:      "智能柜术语统一为存取",
+		Conclusion: "智能柜业务必须使用存取，严禁使用借还",
+		Reason:     "用户明确纠正业务概念",
+	}, false, t1)
+	if err != nil {
+		t.Fatalf("UpsertCard other: %v", err)
+	}
+
+	// 1. Cross-project search from sports-center MUST NOT return locker-service cards
+	sr, err := v.Search([]string{"venue-booking", "personal"}, "智能柜 存取 借还", 10, false)
+	if err != nil {
+		t.Fatalf("Search cross-project: %v", err)
+	}
+	if len(sr.Hits) != 0 {
+		t.Fatalf("expected 0 cross-project hits, got %+v", sr.Hits)
+	}
+
+	// 2. Cross-project ReadCard by exact ID MUST fail with ErrNotFound
+	if _, err := v.ReadCard([]string{"venue-booking", "personal"}, other.ID, false); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound on cross-project ID read, got %v", err)
+	}
+
+	// 3. Mixed Chinese + camelCase + error-code search (including unspaced Chinese+ASCII like "给T3做") succeeds
+	toks := TokenizeForFTS("专门给T3做跨模型记忆修复409错误")
+	if !strings.Contains(" "+toks+" ", " t3 ") || !strings.Contains(" "+toks+" ", " 409 ") || !strings.Contains(toks, "跨模") {
+		t.Fatalf("unspaced CJK+ASCII tokenization failed: %s", toks)
+	}
+	sr2, err := v.Search([]string{"venue-booking", "personal"}, "储值卡 storedCard 409", 10, false)
+	if err != nil {
+		t.Fatalf("Search authorized: %v", err)
+	}
+	if len(sr2.Hits) != 1 || sr2.Hits[0].ID != c1.ID {
+		t.Fatalf("expected hit %s, got %+v", c1.ID, sr2.Hits)
+	}
+
+	// 4. Supersede same topic_key: old Markdown preserved untouched in archive/, new active card created
+	t2 := t1.Add(time.Hour)
+	c2, err := v.UpsertCard(Card{
+		Project:    "venue-booking",
+		TopicKey:   "payment/stored-card",
+		Type:       TypeRule,
+		Maturity:   MaturityVerified,
+		Title:      "储值卡余额不足禁止拼单支付",
+		Conclusion: "储值卡余额不足时禁止自动拼接微信混合支付，直接提示充值",
+		Reason:     "财务对账不允许单笔订单跨渠道拆账",
+		Excluded:   "自动组合微信支付（旧 V1 方案已废止）",
+		Sources:    []string{"codex:s2"},
+	}, true, t2)
+	if err != nil {
+		t.Fatalf("UpsertCard supersede: %v", err)
+	}
+	if c2.ID == c1.ID || c2.Supersedes != c1.ID {
+		t.Fatalf("expected new ID superseding %s, got %+v", c1.ID, c2)
+	}
+
+	// Default search returns ONLY active V2, never superseded V1
+	sr3, err := v.Search([]string{"venue-booking"}, "储值卡 微信", 10, false)
+	if err != nil {
+		t.Fatalf("Search after supersede: %v", err)
+	}
+	if len(sr3.Hits) != 1 || sr3.Hits[0].ID != c2.ID {
+		t.Fatalf("expected only V2 active card, got %+v", sr3.Hits)
+	}
+
+	// ReadCard with includeHistory=true returns V2 + untouched V1 archive body
+	rr, err := v.ReadCard([]string{"venue-booking"}, c2.ID, true)
+	if err != nil {
+		t.Fatalf("ReadCard history: %v", err)
+	}
+	if len(rr.History) != 1 || !strings.Contains(rr.History[0], "早期测试规则") {
+		t.Fatalf("expected untouched V1 archive in history, got %+v", rr.History)
+	}
+
+	// 5. Bidirectional human file edit & deletion sync + INDEX.md token budget check
+	edited := strings.ReplaceAll(rr.Markdown, "直接提示充值", "直接返回错误码 409 并提示充值")
+	if err := os.WriteFile(c2.FilePath, []byte(edited), 0o600); err != nil {
+		t.Fatalf("human edit write: %v", err)
+	}
+	sr4, err := v.Search([]string{"venue-booking"}, "返回错误码", 10, false)
+	if err != nil || len(sr4.Hits) != 1 {
+		t.Fatalf("human edit not synced into FTS5: err=%v hits=%+v", err, sr4.Hits)
+	}
+
+	idxBytes, err := os.ReadFile(filepath.Join(dir, "projects", "venue-booking", "INDEX.md"))
+	if err != nil {
+		t.Fatalf("read INDEX.md: %v", err)
+	}
+	if len([]rune(string(idxBytes))) > 1500 || !strings.Contains(string(idxBytes), c2.ID) {
+		t.Fatalf("INDEX.md invalid or too large: %s", string(idxBytes))
+	}
+
+	// 6. Delete index.sqlite completely and verify full rebuild from Markdown files alone!
+	_ = v.Close()
+	if err := os.Remove(filepath.Join(dir, "index.sqlite")); err != nil {
+		t.Fatalf("remove sqlite: %v", err)
+	}
+	vRebuilt, err := OpenVault(dir)
+	if err != nil {
+		t.Fatalf("reopen vault: %v", err)
+	}
+	defer vRebuilt.Close()
+	sr5, err := vRebuilt.Search([]string{"venue-booking"}, "财务对账", 10, false)
+	if err != nil || len(sr5.Hits) != 1 || sr5.Hits[0].ID != c2.ID {
+		t.Fatalf("rebuild from markdown failed: err=%v hits=%+v", err, sr5.Hits)
+	}
+}
+
+func TestVaultConcurrentContention(t *testing.T) {
+	dir := t.TempDir()
+	v, err := OpenVault(dir)
+	if err != nil {
+		t.Fatalf("OpenVault: %v", err)
+	}
+	defer v.Close()
+
+	const workers = 12
+	startGate := make(chan struct{})
+	var wg sync.WaitGroup
+	errCh := make(chan error, workers*2)
+
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-startGate
+			topic := fmt.Sprintf("concurrency/topic-%d", idx%4)
+			_, err := v.UpsertCard(Card{
+				Project:    "t3code",
+				TopicKey:   topic,
+				Type:       TypeDecision,
+				Maturity:   MaturityImplemented,
+				Title:      fmt.Sprintf("并发写入验证 %d", idx),
+				Conclusion: fmt.Sprintf("并发协程 %d 更新结论", idx),
+				Reason:     "验证互斥锁与原子重命名争用安全",
+			}, idx%3 == 0, time.Now().UTC().Add(time.Duration(idx)*time.Millisecond))
+			if err != nil {
+				errCh <- err
+				return
+			}
+			if _, err := v.Search([]string{"t3code", "personal"}, "并发写入", 10, false); err != nil {
+				errCh <- err
+			}
+		}(i)
+	}
+
+	close(startGate)
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("concurrent contention error: %v", err)
+	}
+
+	actives, err := v.ActiveCards("t3code")
+	if err != nil {
+		t.Fatalf("ActiveCards: %v", err)
+	}
+	if len(actives) != 4 {
+		t.Fatalf("expected exactly 4 distinct active topic_keys after concurrent upserts, got %d", len(actives))
+	}
+}
+
+func TestReviewerRegressionSuite(t *testing.T) {
+	dir := t.TempDir()
+	v, err := OpenVault(dir)
+	if err != nil {
+		t.Fatalf("OpenVault: %v", err)
+	}
+	defer v.Close()
+
+	now := time.Date(2026, 12, 16, 3, 0, 0, 0, time.UTC)
+
+	// 1. Refine MUST preserve human-added custom Markdown sections
+	card, err := v.UpsertCard(Card{
+		Project:    "t3code",
+		TopicKey:   "review/human-edit",
+		Type:       TypeDecision,
+		Maturity:   MaturityConfirmed,
+		Title:      "初始决策标题",
+		Conclusion: "初始结论V1",
+		Reason:     "初始原因",
+	}, false, now)
+	if err != nil {
+		t.Fatalf("create card: %v", err)
+	}
+	raw, err := os.ReadFile(card.FilePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	withHuman := string(raw) + "\n## 手工补充章节\n- 人工编写的重要排障备注不许丢失\n"
+	if err := os.WriteFile(card.FilePath, []byte(withHuman), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	refined, err := v.UpsertCard(Card{
+		Project:    "t3code",
+		TopicKey:   "review/human-edit",
+		Type:       TypeDecision,
+		Maturity:   MaturityVerified,
+		Title:      "更新后的决策标题",
+		Conclusion: "补充验证后的结论",
+		Reason:     "补充原因",
+	}, false, now.Add(time.Minute))
+	if err != nil {
+		t.Fatalf("refine card: %v", err)
+	}
+	afterRaw, err := os.ReadFile(refined.FilePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(afterRaw), "## 手工补充章节") || !strings.Contains(string(afterRaw), "人工编写的重要排障备注不许丢失") {
+		t.Fatalf("human section lost after refine:\n%s", string(afterRaw))
+	}
+
+	// 2. Supersede MUST retain archive DB row immediately (without needing a second Sync!)
+	sup, err := v.UpsertCard(Card{
+		Project:    "t3code",
+		TopicKey:   "review/human-edit",
+		Type:       TypeDecision,
+		Maturity:   MaturityVerified,
+		Title:      "替代旧版的全新决策",
+		Conclusion: "全新结论V2",
+		Reason:     "方案重做",
+	}, true, now.Add(2*time.Minute))
+	if err != nil {
+		t.Fatalf("supersede card: %v", err)
+	}
+	var dbCount int
+	if err := v.db.QueryRow(`SELECT COUNT(*) FROM cards WHERE project = 't3code'`).Scan(&dbCount); err != nil {
+		t.Fatal(err)
+	}
+	if dbCount != 2 || sup.Supersedes != card.ID {
+		t.Fatalf("expected immediate DB row count=2 (active + archived), got count=%d sup=%+v", dbCount, sup)
+	}
+
+	// 3. Symlink inside cards/ pointing outside vault MUST be ignored by Sync and blocked by safeJoinLocked
+	outsideSecret := filepath.Join(t.TempDir(), "outside-secret.txt")
+	if err := os.WriteFile(outsideSecret, []byte("# Secret\nroot:x:0:0"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	evilLink := filepath.Join(dir, "projects", "t3code", "cards", "EVIL-LINK.md")
+	if err := os.Symlink(outsideSecret, evilLink); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.Sync(); err != nil {
+		t.Fatalf("Sync with symlink: %v", err)
+	}
+	sr, err := v.Search([]string{"t3code"}, "root", 10, true)
+	if err != nil || len(sr.Hits) != 0 {
+		t.Fatalf("symlink content leaked into search index: hits=%+v err=%v", sr.Hits, err)
+	}
+	if _, err := v.safeJoinLocked("projects/t3code/cards/EVIL-LINK.md"); !errors.Is(err, ErrAccessDenied) {
+		t.Fatalf("expected ErrAccessDenied for symlink read, got %v", err)
+	}
+	_ = os.Remove(evilLink)
+
+	// 4. Multi-instance contention (simulating concurrent MCP + hook processes on same vault dir)
+	v2, err := OpenVault(dir)
+	if err != nil {
+		t.Fatalf("OpenVault v2: %v", err)
+	}
+	defer v2.Close()
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 16)
+	for i := 0; i < 8; i++ {
+		wg.Add(2)
+		go func(k int) {
+			defer wg.Done()
+			_, e := v.UpsertCard(Card{
+				Project:    "t3code",
+				TopicKey:   fmt.Sprintf("multi/a-%d", k),
+				Type:       TypeRule,
+				Title:      fmt.Sprintf("实例A规则%d", k),
+				Conclusion: "跨实例并发写入A",
+			}, false, now.Add(time.Duration(k)*time.Second))
+			if e != nil {
+				errs <- e
+			}
+		}(i)
+		go func(k int) {
+			defer wg.Done()
+			_, e := v2.UpsertCard(Card{
+				Project:    "t3code",
+				TopicKey:   fmt.Sprintf("multi/b-%d", k),
+				Type:       TypeRule,
+				Title:      fmt.Sprintf("实例B规则%d", k),
+				Conclusion: "跨实例并发写入B",
+			}, false, now.Add(time.Duration(k)*time.Second))
+			if e != nil {
+				errs <- e
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for e := range errs {
+		t.Fatalf("multi-instance race error: %v", e)
+	}
+}
