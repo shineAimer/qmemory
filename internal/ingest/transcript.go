@@ -79,7 +79,7 @@ func ParseTranscript(path string) (*SessionRecord, error) {
 	switch {
 	case strings.HasPrefix(name, "rollout-"):
 		record.Source = "codex"
-	case name == "transcript.jsonl":
+	case name == "transcript.jsonl" || name == "transcript_full.jsonl":
 		record.Source = "antigravity"
 		dir := filepath.Dir(path)
 		if filepath.Base(dir) == "logs" && filepath.Base(filepath.Dir(dir)) == ".system_generated" {

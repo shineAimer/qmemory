@@ -22,10 +22,12 @@
 4. **跨端历史存量回填（`qmemory backfill`）**
    - 支持一次性扫描 Codex（Linux / WSL / Windows）、Antigravity（Gemini）、Claude Code 历史 JSONL 会话，自动归一 Windows UNC 与 Git `.worktrees` 路径、过滤委派子任务重复记录，并严格按时间正序回放演进。
 5. **按进程 `cwd` 硬隔离 + 三层渐进式披露**
-   - **L1（`< 500 Token` 静态路标）**：每项目自动维护精简 `INDEX.md`（核心红线 + 活跃卡片清单），常驻命中模型缓存；
+   - **L1（`< 500 Token` 静态路标）**：每项目自动维护精简 `INDEX.md`（核心红线 + 活跃卡片清单），并在 MCP `initialize` 握手指令中自动下发当前项目的路标（零额外工具调用，常驻命中模型缓存）；
    - **L2（`memory_search`）**：返回 BM25 命中摘要与近期未提炼会话简报；
    - **L3（`memory_read`）**：按卡片 ID 拉取完整 Markdown 原件（可选展开 `supersedes` 历史旧版）；
    - `stdio` MCP 服务按启动进程 `cwd` 锁定 `当前项目 + personal`，拒绝跨项目查询、越权 ID 读取及软链逃逸。
+6. **毫秒级异步无阻塞 `Stop` Hook（`qmemory hook --async`）**
+   - 收到客户端会话结束事件后立即派生独立后台进程完成脱敏提炼（自动跳过中途暂停与子智能体会话），前台 `< 20ms` 返回 `{}`，零交互卡顿。
 
 ---
 

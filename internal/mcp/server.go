@@ -44,6 +44,22 @@ func NewServer(vault *store.Vault, startupCWD string) *Server {
 func (s *Server) LockedProject() string  { return s.lockedProject }
 func (s *Server) AllowedScope() []string { return append([]string(nil), s.allowedScope...) }
 
+// buildInitializeInstructions embeds the L1 compact (<500 token) INDEX.md landmark
+// directly into MCP initialize handshake instructions so every connected model
+// sees active project redlines & card IDs at zero extra tool-call cost (Prompt-Cache friendly).
+func (s *Server) buildInitializeInstructions() string {
+	var b strings.Builder
+	b.WriteString(fmt.Sprintf(
+		"QMemory 本地知识库（当前硬锁定范围：%s）。涉及历史业务规则、架构决定、跨模型交接或曾踩坑模块时，先对照下方路标，按 ID 调 memory_read 读 Markdown 原件，或用 memory_search 检索关键词；用户明确拍板新决定/纠正时调 memory_record。",
+		strings.Join(s.allowedScope, " + "),
+	))
+	if idx := s.vault.ReadProjectIndexFast(s.lockedProject); idx != "" {
+		b.WriteString("\n\n")
+		b.WriteString(idx)
+	}
+	return b.String()
+}
+
 type rpcRequest struct {
 	JSONRPC string          `json:"jsonrpc"`
 	ID      json.RawMessage `json:"id,omitempty"`
@@ -178,10 +194,7 @@ func (s *Server) dispatch(method string, params json.RawMessage) (any, *rpcError
 		if p.ProtocolVersion == "2025-03-26" || p.ProtocolVersion == "2025-06-18" {
 			proto = p.ProtocolVersion
 		}
-		instr := fmt.Sprintf(
-			"QMemory 本地知识库（当前硬锁定范围：%s）。涉及历史业务规则、架构决定、跨模型交接或曾踩坑模块时，先用 memory_search 查摘要列表，再按 ID 调 memory_read 读 Markdown 原件；用户明确要求记住新决定/纠正时调 memory_record。",
-			strings.Join(s.allowedScope, " + "),
-		)
+		instr := s.buildInitializeInstructions()
 		return map[string]any{
 			"protocolVersion": proto,
 			"capabilities": map[string]any{
@@ -189,7 +202,7 @@ func (s *Server) dispatch(method string, params json.RawMessage) (any, *rpcError
 			},
 			"serverInfo": map[string]any{
 				"name":    "qmemory",
-				"version": "0.1.0",
+				"version": "0.2.0",
 			},
 			"instructions": instr,
 		}, nil

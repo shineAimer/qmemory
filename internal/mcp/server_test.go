@@ -75,4 +75,10 @@ func TestMCPProjectJailAndFraming(t *testing.T) {
 	if err := json.Unmarshal(listResp, &parsed); err != nil || len(parsed.Result.Tools) != 3 {
 		t.Fatalf("expected exactly 3 MCP tools, got %s", string(listResp))
 	}
+
+	// Verify subsequent initialize handshake automatically embeds the project's L1 INDEX.md landmark
+	initAfter := srv.HandleJSON([]byte(`{"jsonrpc":"2.0","id":6,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}`))
+	if !strings.Contains(string(initAfter), "锁定CWD范围") || strings.Contains(string(initAfter), "115200") {
+		t.Fatalf("expected project L1 INDEX.md landmark in initialize instructions without cross-project leak: %s", string(initAfter))
+	}
 }

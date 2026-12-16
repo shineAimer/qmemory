@@ -163,7 +163,20 @@ func (v *Vault) lockProcess() error {
 	if v.lockFile == nil {
 		return nil
 	}
-	return syscall.Flock(int(v.lockFile.Fd()), syscall.LOCK_EX)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		err := syscall.Flock(int(v.lockFile.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		if err == nil {
+			return nil
+		}
+		if !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EAGAIN) {
+			return err
+		}
+		if time.Now().After(deadline) {
+			return errors.New("vault lock busy timeout (5s)")
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
 }
 
 func (v *Vault) unlockProcess() {
@@ -760,10 +773,10 @@ func (v *Vault) writeProjectIndexLocked(project string) error {
 		sort.SliceStable(all, func(i, j int) bool {
 			return all[i].UpdatedAt > all[j].UpdatedAt
 		})
-		// Show non-redline cards first, cap total file size at 1400 runes (~420 tokens)
+		// Show non-redline cards first, cap total file size (including redlines!) at 1450 runes (<500 tokens)
 		for _, c := range others {
 			line := fmt.Sprintf("- [%s] (%s/%s) %s\n", c.ID, c.Type, c.Maturity, truncateRunes(c.Title, 42))
-			if len([]rune(b.String()))+len([]rune(line)) > 1400 {
+			if len([]rune(b.String()))+len([]rune(line)) > 1450 {
 				b.WriteString(fmt.Sprintf("- …其余 %d 张卡请通过 `memory_search` 按关键词检索\n", len(others)-shown))
 				break
 			}
@@ -1006,6 +1019,10 @@ func (v *Vault) safeJoinLocked(relPath string) (string, error) {
 func (v *Vault) AppendRecentBrief(project string, brief RecentBrief) error {
 	v.mu.Lock()
 	defer v.mu.Unlock()
+	if err := v.lockProcess(); err != nil {
+		return err
+	}
+	defer v.unlockProcess()
 
 	project = SanitizeProjectSlug(project)
 	baseDir := v.projectBaseDir(project)
@@ -1082,6 +1099,10 @@ func (v *Vault) IsSessionIngested(sessionKey, contentHash string) (bool, error) 
 func (v *Vault) MarkSessionIngested(sessionKey, source, project, filePath, contentHash string, cardsCreated int) error {
 	v.mu.Lock()
 	defer v.mu.Unlock()
+	if err := v.lockProcess(); err != nil {
+		return err
+	}
+	defer v.unlockProcess()
 	_, err := v.db.Exec(`
 INSERT INTO ingested_sessions (session_key, source, project, file_path, content_hash, cards_created, processed_at)
 VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -1091,6 +1112,48 @@ ON CONFLICT(session_key) DO UPDATE SET
 	processed_at = excluded.processed_at`,
 		sessionKey, source, SanitizeProjectSlug(project), filePath, contentHash, cardsCreated, time.Now().UTC().Format(time.RFC3339))
 	return err
+}
+
+// ReadProjectIndexFast reads the atomic `<project>/INDEX.md` snapshot directly from disk
+// without taking SQLite or flock locks so MCP `initialize` handshakes never block on background backfill.
+func (v *Vault) ReadProjectIndexFast(project string) string {
+	proj := SanitizeProjectSlug(project)
+	idxPath := filepath.Join(v.projectBaseDir(proj), "INDEX.md")
+	b, err := os.ReadFile(idxPath)
+	if err != nil {
+		return ""
+	}
+	s := strings.TrimSpace(string(b))
+	if strings.Contains(s, "(暂无已提炼卡片)") {
+		return ""
+	}
+	return s
+}
+
+// ReadProjectIndex returns the compact `<500 token` L1 INDEX.md content for `project`
+// if the project currently has at least one active card (empty string otherwise).
+func (v *Vault) ReadProjectIndex(project string) (string, error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if _, err := v.syncLocked(); err != nil {
+		return "", err
+	}
+	proj := SanitizeProjectSlug(project)
+	var cnt int
+	if err := v.db.QueryRow(`SELECT COUNT(*) FROM cards WHERE project = ? AND status = 'active'`, proj).Scan(&cnt); err != nil || cnt == 0 {
+		return "", err
+	}
+	idxPath := filepath.Join(v.projectBaseDir(proj), "INDEX.md")
+	b, err := os.ReadFile(idxPath)
+	if os.IsNotExist(err) {
+		if wErr := v.writeProjectIndexLocked(proj); wErr == nil {
+			b, err = os.ReadFile(idxPath)
+		}
+	}
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(string(b)), nil
 }
 
 // Stats returns per-project active/superseded card counts and total ingested session count.

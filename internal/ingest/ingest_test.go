@@ -19,12 +19,40 @@ func TestRedact(t *testing.T) {
 		"apiKey=AIzaSyXabc123def456ghi7890123",
 		"token: hunter2_secret",
 		"secret_key=my_secret_123",
-		"ghp_1234567890abcdefghij123456",
+		"auth_token=xxx", "accessToken: xxx", "api_key=xxx", "secret=xxx",
+		"clientSecret=xxx", "password=xxx", "passwd=xxx", "pwd=xxx", "private_key=xxx",
+		"AIzaSyXabc123def456ghi7890123", "ghp_1234567890abcdefghij123456",
+		"AKIA1234567890ABCDEF", "LTAI1234567890ABCDEF",
+		`api_key_v2: "hunter2"`, "client_secret_id=abc123", "token_1=secretval",
 	} {
 		t.Run(secret, func(t *testing.T) {
 			clean, hits := Redact("prefix " + secret + " suffix")
 			if clean != "prefix [REDACTED] suffix" || hits < 1 {
 				t.Fatalf("Redact = %q, %d", clean, hits)
+			}
+		})
+	}
+}
+
+func TestRedactPreservesNonCredentials(t *testing.T) {
+	for _, input := range []string{
+		"tokenizer: unicode61",
+		"tokenize='unicode61'",
+		"max_tokens: 4096",
+		"input_tokens=120",
+		"output_tokens: 32",
+		"cache_read_tokens: 0",
+		`{"max_tokens": 4096, "tokenizer": "unicode61"}`,
+		"Use tokenizer: unicode61 for text indexing.",
+		"password_policy: strong",
+		"secret_key_rotation: enabled",
+		"PWD=/home/user/workspace",
+		"OLDPWD=/tmp",
+	} {
+		t.Run(input, func(t *testing.T) {
+			clean, hits := Redact(input)
+			if clean != input || hits != 0 {
+				t.Errorf("Redact = %q, %d; want %q, 0", clean, hits, input)
 			}
 		})
 	}
@@ -44,7 +72,7 @@ func TestResolveProject(t *testing.T) {
 		{"/home/u/t3-rd-check", "", "/home/u/t3-rd-check", true},
 		{"/home/ubuntu", "personal", "/home/ubuntu", false},
 		{`C:\Users\demo`, "personal", "C:/Users/demo", false},
-		{"/home/u/.t3/worktrees/sport-ads-app/wt-1", "sport-ads-app", "/home/u/.t3/worktrees/sport-ads-app", false},
+		{"/home/u/.t3/worktrees/acme-app/wt-1", "acme-app", "/home/u/.t3/worktrees/acme-app", false},
 		{"/tmp/example", "", "/tmp/example", true},
 	} {
 		slug, root, skip := ResolveProject(tt.path)
@@ -106,5 +134,24 @@ func TestParseTranscript(t *testing.T) {
 	subRec, err := ParseTranscript(subPath)
 	if err != nil || !subRec.IsSubagent {
 		t.Fatalf("expected IsSubagent=true, got rec=%+v err=%v", subRec, err)
+	}
+
+	// Verify Antigravity transcript_full.jsonl extracts brain/<uuid> as SessionID
+	brainLogs := filepath.Join(t.TempDir(), "brain", "conv-uuid-1234", ".system_generated", "logs")
+	if err := os.MkdirAll(brainLogs, 0700); err != nil {
+		t.Fatal(err)
+	}
+	fullPath := filepath.Join(brainLogs, "transcript_full.jsonl")
+	fullLines := strings.Join([]string{
+		`{"type":"SYSTEM_MESSAGE","created_at":"2026-02-01T00:00:00Z","content":"Command Working Directory: /workspace/acme-app"}`,
+		`{"type":"USER_INPUT","created_at":"2026-02-01T00:00:01Z","content":"<USER_REQUEST><user_request>hello</user_request></USER_REQUEST>"}`,
+		`{"type":"PLANNER_RESPONSE","created_at":"2026-02-01T00:00:02Z","content":"world"}`,
+	}, "\n")
+	if err := os.WriteFile(fullPath, []byte(fullLines), 0600); err != nil {
+		t.Fatal(err)
+	}
+	fullRec, err := ParseTranscript(fullPath)
+	if err != nil || fullRec.Source != "antigravity" || fullRec.SessionID != "conv-uuid-1234" || fullRec.CWD != "/workspace/acme-app" {
+		t.Fatalf("unexpected transcript_full parse: %+v err=%v", fullRec, err)
 	}
 }
