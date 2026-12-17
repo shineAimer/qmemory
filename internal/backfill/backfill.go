@@ -301,6 +301,13 @@ func IngestSingleSessionDetailed(ctx context.Context, vault *store.Vault, ext *e
 	if err != nil {
 		return stats, err
 	}
+	if !strings.EqualFold(strings.TrimSpace(project), "personal") {
+		personalCards, pErr := vault.ActiveCards("personal")
+		if pErr != nil {
+			return stats, pErr
+		}
+		existing = append(existing, personalCards...)
+	}
 
 	res, err := ext.Extract(ctx, project, rec, existing)
 	if err != nil {
