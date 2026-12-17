@@ -95,10 +95,14 @@ func DiscoverDefaultPaths() []string {
 		)
 	}
 
-	// Windows mounted user profiles (/mnt/c/Users/*/.codex)
+	// Windows mounted user profiles (/mnt/c/Users/*/.codex), skipping shared/system profiles
 	if winUsers, err := os.ReadDir("/mnt/c/Users"); err == nil {
 		for _, u := range winUsers {
 			if !u.IsDir() {
+				continue
+			}
+			switch strings.ToLower(u.Name()) {
+			case "public", "default", "default user", "all users":
 				continue
 			}
 			base := filepath.Join("/mnt/c/Users", u.Name())

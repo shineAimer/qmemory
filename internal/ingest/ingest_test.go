@@ -58,6 +58,33 @@ func TestRedactPreservesNonCredentials(t *testing.T) {
 	}
 }
 
+func TestTranslateHostPath(t *testing.T) {
+	for _, tt := range []struct {
+		raw, want string
+	}{
+		{`C:\Users\demo\.codex\sessions\a.jsonl`, "/mnt/c/Users/demo/.codex/sessions/a.jsonl"},
+		{`\\?\C:\Users\demo\work\repo\`, "/mnt/c/Users/demo/work/repo"},
+		{`C:\`, "/mnt/c"},
+		{"C:", "/mnt/c"},
+		{"d:/work/a.jsonl", "/mnt/d/work/a.jsonl"},
+		{`\\wsl.localhost\Ubuntu\home\demo\a.jsonl`, "/home/demo/a.jsonl"},
+		{`\\?\UNC\wsl$\Ubuntu\home\demo\a.jsonl`, "/home/demo/a.jsonl"},
+		{`\\?\UNC\WSL.LOCALHOST\Ubuntu\home\demo\a.jsonl`, "/home/demo/a.jsonl"},
+		{`\\wsl$\Ubuntu\home\demo\a.jsonl`, "/home/demo/a.jsonl"},
+		{`\\wsl.localhost\Ubuntu\home\demo\..\work\a.jsonl`, "/home/work/a.jsonl"},
+		{`\\wsl.localhost\Ubuntu\..\..\etc\passwd`, ""},
+		{`\\wsl.localhost\..\Ubuntu\home\demo`, ""},
+		{`C:\..\..\etc\passwd`, ""},
+		{"/home/demo/./work/../a.jsonl", "/home/demo/a.jsonl"},
+		{`/home/demo/a\b.jsonl`, `/home/demo/a\b.jsonl`},
+		{"  ", ""},
+	} {
+		if got := TranslateHostPath(tt.raw); got != tt.want {
+			t.Errorf("TranslateHostPath(%q) = %q, want %q", tt.raw, got, tt.want)
+		}
+	}
+}
+
 func TestResolveProject(t *testing.T) {
 	for _, tt := range []struct {
 		path, slug, root string
@@ -65,15 +92,28 @@ func TestResolveProject(t *testing.T) {
 	}{
 		{`\\wsl.localhost\Ubuntu-24.04\home\ubuntu\demo\.worktrees\fix`, "demo", "/home/ubuntu/demo", false},
 		{`\\?\unc\wsl$\Ubuntu\home\ubuntu\demo`, "demo", "/home/ubuntu/demo", false},
-		{`C:\Users\u\Documents\Codex\draft`, "personal", "C:/Users/u/Documents/Codex", false},
+		{`C:\Users\u\Documents\Codex\draft`, "personal", "/mnt/c/Users/u/Documents/Codex", false},
 		{"/home/u/.t3/scratch/session", "personal", "/home/u/.t3/scratch", false},
 		{"/home/u/shrimp-pilot/nested", "", "/home/u/shrimp-pilot/nested", true},
 		{"/home/u/venue-eval-test", "", "/home/u/venue-eval-test", true},
 		{"/home/u/t3-rd-check", "", "/home/u/t3-rd-check", true},
 		{"/home/ubuntu", "personal", "/home/ubuntu", false},
-		{`C:\Users\demo`, "personal", "C:/Users/demo", false},
+		{`C:\Users\demo`, "personal", "/mnt/c/Users/demo", false},
 		{"/home/u/.t3/worktrees/acme-app/wt-1", "acme-app", "/home/u/.t3/worktrees/acme-app", false},
+		{"/mnt/c/windows/system32", "personal", "/mnt/c/windows/system32", false},
+		{"c:/windows/system32", "personal", "/mnt/c/windows/system32", false},
+		{`C:\Windows\System32`, "personal", "/mnt/c/Windows/System32", false},
+		{`C:\Windows`, "personal", "/mnt/c/Windows", false},
+		{`C:\`, "personal", "/mnt/c", false},
+		{`D:\Users\demo`, "personal", "/mnt/d/Users/demo", false},
+		{`\\?\C:\Users\demo\work\alpha`, "alpha", "/mnt/c/Users/demo/work/alpha", false},
+		{`C:\Users\demo\AppData\Local\Programs\Codex`, "personal", "/mnt/c/Users/demo/AppData/Local/Programs/Codex", false},
+		{`D:\Program Files\Codex`, "personal", "/mnt/d/Program Files/Codex", false},
+		{`C:\Program Files\WindowsApps\Codex`, "personal", "/mnt/c/Program Files/WindowsApps/Codex", false},
+		{"d:/WindowsApps/Codex", "personal", "/mnt/d/WindowsApps/Codex", false},
+		{"d:/work/system32", "system32", "/mnt/d/work/system32", false},
 		{"/tmp/example", "", "/tmp/example", true},
+		{`\\wsl.localhost\Ubuntu\`, "", "/", true},
 	} {
 		slug, root, skip := ResolveProject(tt.path)
 		if slug != tt.slug || root != tt.root || skip != tt.skip {

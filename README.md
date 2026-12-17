@@ -82,6 +82,8 @@ qmemory mcp
 
 ### MCP 客户端接入示例
 
+**Linux / macOS / WSL 本地接入：**
+
 ```json
 {
   "mcpServers": {
@@ -92,6 +94,17 @@ qmemory mcp
   }
 }
 ```
+
+**Windows 桌面客户端（如 Codex Desktop）跨端共享 WSL 知识库（`config.toml`）：**
+
+```toml
+[mcp_servers.qmemory]
+command = 'C:\Windows\System32\wsl.exe'
+args = ["-d", "Ubuntu-24.04", "--", "/home/<wsl-user>/.local/bin/qmemory", "mcp"]
+startup_timeout_sec = 30
+```
+
+> 自动将 Windows 盘符路径（`C:\...` -> `/mnt/c/...`）与 WSL UNC 工作区路径（`\\wsl.localhost\<distro>\...`）归一转换为 WSL 本地路径，与 WSL 内终端会话实时双向读写共享同一套 Markdown 原件与 SQLite 索引。
 
 ## License
 

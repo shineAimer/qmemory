@@ -75,7 +75,7 @@ func main() {
 }
 
 func openDefaultVault(vaultFlag string) (*store.Vault, error) {
-	root := strings.TrimSpace(vaultFlag)
+	root := ingest.TranslateHostPath(vaultFlag)
 	if root == "" {
 		var err error
 		root, err = store.DefaultVaultRoot()
@@ -115,11 +115,15 @@ func runMCP(args []string) error {
 	}
 	defer vault.Close()
 
+	explicitCWD := strings.TrimSpace(*cwdFlag) != ""
 	cwd := strings.TrimSpace(*cwdFlag)
 	if cwd == "" {
 		cwd, _ = os.Getwd()
 	}
 	srv := mcp.NewServer(vault, cwd)
+	if explicitCWD {
+		srv.DisableInitNarrowing()
+	}
 	return srv.ServeStdio(os.Stdin, os.Stdout)
 }
 
@@ -150,10 +154,17 @@ func runBackfill(ctx context.Context, args []string) error {
 	}
 	defer vault.Close()
 
+	var normalizedFiles []string
+	for _, f := range files {
+		if tf := ingest.TranslateHostPath(f); tf != "" {
+			normalizedFiles = append(normalizedFiles, tf)
+		}
+	}
+
 	ext := extract.NewExtractor(extract.ConfigFromEnv())
 	rep, err := backfill.Run(ctx, vault, ext, backfill.Options{
 		ProjectFilter:    *project,
-		ExplicitFiles:    files,
+		ExplicitFiles:    normalizedFiles,
 		Limit:            *limit,
 		DryRun:           *dryRun,
 		IncludeSubagents: *includeSub,
@@ -194,19 +205,19 @@ func parseHookPayload(raw []byte) (tPath string, cwdHint string, skip bool) {
 
 	for _, k := range []string{"transcript_path", "transcriptPath"} {
 		if v, ok := payload[k].(string); ok && strings.TrimSpace(v) != "" {
-			tPath = strings.TrimSpace(v)
+			tPath = ingest.TranslateHostPath(v)
 			break
 		}
 	}
 	for _, k := range []string{"cwd", "workingDirectory", "workspaceRoot"} {
 		if v, ok := payload[k].(string); ok && strings.TrimSpace(v) != "" {
-			cwdHint = strings.TrimSpace(v)
+			cwdHint = ingest.TranslateHostPath(v)
 			break
 		}
 	}
 	if tPath == "" {
 		if art, ok := payload["artifactDir"].(string); ok && strings.TrimSpace(art) != "" {
-			cand := filepath.Join(strings.TrimSpace(art), ".system_generated", "logs", "transcript.jsonl")
+			cand := filepath.Join(ingest.TranslateHostPath(art), ".system_generated", "logs", "transcript.jsonl")
 			if _, err := os.Stat(cand); err == nil {
 				tPath = cand
 			}
@@ -228,15 +239,46 @@ func parseHookPayload(raw []byte) (tPath string, cwdHint string, skip bool) {
 	return tPath, cwdHint, tPath == ""
 }
 
-func locateTranscriptBySessionID(sid string) string {
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return ""
+func isSkippedWindowsProfile(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "", "public", "default", "default user", "all users":
+		return true
+	default:
+		return false
 	}
-	return locateTranscriptInRoots(sid, []string{
-		filepath.Join(home, ".codex", "sessions"),
-		filepath.Join(home, ".claude", "projects"),
-	})
+}
+
+func locateTranscriptBySessionID(sid string) string {
+	var roots []string
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		roots = append(roots,
+			filepath.Join(home, ".codex", "sessions"),
+			filepath.Join(home, ".claude", "projects"),
+		)
+	}
+	if winUser := strings.TrimSpace(os.Getenv("USERNAME")); winUser != "" && !strings.ContainsAny(winUser, `/\..`) && !isSkippedWindowsProfile(winUser) {
+		base := filepath.Join("/mnt/c/Users", winUser)
+		if st, err := os.Stat(base); err == nil && st.IsDir() {
+			roots = append(roots,
+				filepath.Join(base, ".codex", "sessions"),
+				filepath.Join(base, ".claude", "projects"),
+			)
+			return locateTranscriptInRoots(sid, roots)
+		}
+	}
+	if winUsers, err := os.ReadDir("/mnt/c/Users"); err == nil {
+		for _, u := range winUsers {
+			if !u.IsDir() || isSkippedWindowsProfile(u.Name()) {
+				continue
+			}
+			base := filepath.Join("/mnt/c/Users", u.Name())
+			roots = append(roots,
+				filepath.Join(base, ".codex", "sessions"),
+				filepath.Join(base, ".claude", "projects"),
+			)
+		}
+	}
+	return locateTranscriptInRoots(sid, roots)
 }
 
 func locateTranscriptInRoots(sid string, roots []string) string {
@@ -296,8 +338,8 @@ func runHook(ctx context.Context, args []string) (isWorker bool, err error) {
 		return false, err
 	}
 
-	tPath := strings.TrimSpace(*fileFlag)
-	cwdHint := strings.TrimSpace(*cwdFlag)
+	tPath := ingest.TranslateHostPath(*fileFlag)
+	cwdHint := ingest.TranslateHostPath(*cwdFlag)
 	if tPath == "" && !*workerFlag {
 		raw, _ := io.ReadAll(io.LimitReader(os.Stdin, 2<<20))
 		var skip bool

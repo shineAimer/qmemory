@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -16,16 +17,20 @@ import (
 
 // Server implements a project-jailed stdio MCP server exposing 3 progressive-disclosure tools.
 type Server struct {
-	vault         *store.Vault
-	lockedProject string
-	allowedScope  []string
+	vault           *store.Vault
+	lockedProject   string
+	allowedScope    []string
+	allowInitNarrow bool
+	initialized     bool
 }
 
 // NewServer creates an MCP server locked to the project resolved from `startupCWD`.
 func NewServer(vault *store.Vault, startupCWD string) *Server {
 	proj := "personal"
+	startupSkipped := false
 	if strings.TrimSpace(startupCWD) != "" {
 		slug, _, skip := ingest.ResolveProject(startupCWD)
+		startupSkipped = skip
 		if !skip && slug != "" {
 			proj = store.SanitizeProjectSlug(slug)
 		}
@@ -35,9 +40,69 @@ func NewServer(vault *store.Vault, startupCWD string) *Server {
 		scope = append(scope, "personal")
 	}
 	return &Server{
-		vault:         vault,
-		lockedProject: proj,
-		allowedScope:  scope,
+		vault:           vault,
+		lockedProject:   proj,
+		allowedScope:    scope,
+		allowInitNarrow: !startupSkipped && proj == "personal",
+	}
+}
+
+// DisableInitNarrowing prevents MCP initialize workspace parameters from narrowing a "personal" scope.
+func (s *Server) DisableInitNarrowing() {
+	s.allowInitNarrow = false
+}
+
+// parseWorkspaceURIOrPath converts file:// URIs (including Windows drive and WSL UNC hosts) or raw paths into normalized host paths.
+func parseWorkspaceURIOrPath(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if strings.HasPrefix(strings.ToLower(s), "file://") {
+		u, err := url.Parse(s)
+		if err != nil {
+			return ""
+		}
+		host := u.Host
+		p := u.Path
+		if len(host) == 2 && ((host[0] >= 'a' && host[0] <= 'z') || (host[0] >= 'A' && host[0] <= 'Z')) && host[1] == ':' {
+			return ingest.TranslateHostPath(host + p)
+		}
+		if host != "" && !strings.EqualFold(host, "localhost") {
+			return ingest.TranslateHostPath("//" + host + p)
+		}
+		if len(p) >= 3 && p[0] == '/' && ((p[1] >= 'a' && p[1] <= 'z') || (p[1] >= 'A' && p[1] <= 'Z')) && (len(p) == 3 && p[2] == ':' || strings.HasPrefix(p[2:], ":/")) {
+			p = p[1:]
+		}
+		return ingest.TranslateHostPath(p)
+	}
+	return ingest.TranslateHostPath(s)
+}
+
+func (s *Server) maybeNarrowFromInitialize(candidates ...string) {
+	if s.initialized {
+		return
+	}
+	s.initialized = true
+	if !s.allowInitNarrow || s.lockedProject != "personal" {
+		return
+	}
+	for _, raw := range candidates {
+		norm := parseWorkspaceURIOrPath(raw)
+		if norm == "" {
+			continue
+		}
+		slug, _, skip := ingest.ResolveProject(norm)
+		if skip || slug == "" || slug == "personal" {
+			continue
+		}
+		proj := store.SanitizeProjectSlug(slug)
+		if proj == "" || proj == "personal" {
+			continue
+		}
+		s.lockedProject = proj
+		s.allowedScope = []string{proj, "personal"}
+		return
 	}
 }
 
@@ -187,9 +252,20 @@ func (s *Server) dispatch(method string, params json.RawMessage) (any, *rpcError
 	switch method {
 	case "initialize":
 		var p struct {
-			ProtocolVersion string `json:"protocolVersion"`
+			ProtocolVersion  string `json:"protocolVersion"`
+			RootURI          string `json:"rootUri"`
+			RootPath         string `json:"rootPath"`
+			CWD              string `json:"cwd"`
+			WorkspaceFolders []struct {
+				URI string `json:"uri"`
+			} `json:"workspaceFolders"`
 		}
 		_ = json.Unmarshal(params, &p)
+		cands := []string{p.RootURI, p.RootPath, p.CWD}
+		for _, wf := range p.WorkspaceFolders {
+			cands = append(cands, wf.URI)
+		}
+		s.maybeNarrowFromInitialize(cands...)
 		proto := "2024-11-05"
 		if p.ProtocolVersion == "2025-03-26" || p.ProtocolVersion == "2025-06-18" {
 			proto = p.ProtocolVersion

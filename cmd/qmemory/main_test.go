@@ -40,6 +40,13 @@ func TestParseHookPayloadGuards(t *testing.T) {
 	if skip || gotPath != wantPath || gotCWD != "/workspace/acme-app" {
 		t.Fatalf("unexpected parseHookPayload: path=%q cwd=%q skip=%t", gotPath, gotCWD, skip)
 	}
+
+	// 4. Windows Stop hook payload translates Windows drive transcript_path & WSL UNC cwd
+	winPayload := []byte(`{"transcript_path":"C:\\Users\\demo\\.codex\\sessions\\2026\\12\\16\\rollout-1234.jsonl","cwd":"\\\\wsl.localhost\\Ubuntu-24.04\\workspace\\acme-app"}`)
+	winPath, winCWD, winSkip := parseHookPayload(winPayload)
+	if winSkip || winPath != "/mnt/c/Users/demo/.codex/sessions/2026/12/16/rollout-1234.jsonl" || winCWD != "/workspace/acme-app" {
+		t.Fatalf("unexpected Windows parseHookPayload: path=%q cwd=%q skip=%t", winPath, winCWD, winSkip)
+	}
 }
 
 func TestLocateTranscriptInRootsAndHookLogRedaction(t *testing.T) {

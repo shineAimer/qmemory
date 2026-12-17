@@ -77,8 +77,73 @@ func TestMCPProjectJailAndFraming(t *testing.T) {
 	}
 
 	// Verify subsequent initialize handshake automatically embeds the project's L1 INDEX.md landmark
-	initAfter := srv.HandleJSON([]byte(`{"jsonrpc":"2.0","id":6,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}`))
+	initAfter := srv.HandleJSON([]byte(`{"jsonrpc":"2.0","id":6,"method":"initialize","params":{"protocolVersion":"2024-11-05","rootUri":"file:///workspace/locker-service"}}`))
+	if srv.LockedProject() != "acme-app" {
+		t.Fatalf("initialize must never override non-personal startup lock, got %s", srv.LockedProject())
+	}
 	if !strings.Contains(string(initAfter), "锁定CWD范围") || strings.Contains(string(initAfter), "115200") {
 		t.Fatalf("expected project L1 INDEX.md landmark in initialize instructions without cross-project leak: %s", string(initAfter))
+	}
+}
+
+func TestMCPWindowsSystemStartupNarrowsFromInitializeURI(t *testing.T) {
+	dir := t.TempDir()
+	v, err := store.OpenVault(dir)
+	if err != nil {
+		t.Fatalf("OpenVault: %v", err)
+	}
+	defer v.Close()
+
+	_, err = v.UpsertCard(store.Card{
+		Project:    "acme-app",
+		TopicKey:   "arch/win-bridge",
+		Type:       store.TypeRule,
+		Title:      "桌面端与WSL共享知识库",
+		Conclusion: "通过 wsl.exe 桥接同一 Vault",
+	}, false, time.Date(2026, 12, 16, 3, 0, 0, 0, time.UTC))
+	if err != nil {
+		t.Fatalf("seed acme-app: %v", err)
+	}
+
+	// Simulate Windows GUI client spawning MCP server from C:\Windows\System32 fallback directory
+	srv := NewServer(v, `C:\Windows\System32`)
+	if srv.LockedProject() != "personal" {
+		t.Fatalf("expected initial fallback project=personal, got %s", srv.LockedProject())
+	}
+
+	// First initialize provides WSL UNC rootUri -> narrows once to acme-app + personal
+	initResp := srv.HandleJSON([]byte(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","rootUri":"file://wsl.localhost/Ubuntu-24.04/workspace/acme-app"}}`))
+	if srv.LockedProject() != "acme-app" {
+		t.Fatalf("expected initialize rootUri narrowing to acme-app, got %s", srv.LockedProject())
+	}
+	if !strings.Contains(string(initResp), "桌面端与WSL共享知识库") {
+		t.Fatalf("expected acme-app INDEX.md in narrowed initialize response: %s", string(initResp))
+	}
+
+	// Second initialize attempting to switch to another project must be ignored
+	_ = srv.HandleJSON([]byte(`{"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":"2025-03-26","rootUri":"file:///C:/work/other-project"}}`))
+	if srv.LockedProject() != "acme-app" {
+		t.Fatalf("expected lockedProject to remain immutable after first initialize, got %s", srv.LockedProject())
+	}
+
+	// Verify file:///c%3A/... and %25 literal percent handling, double-slash file://C:/, and UNC .. traversal rejection
+	if got := parseWorkspaceURIOrPath("file:///c%3A/work/100%25_app"); got != "/mnt/c/work/100%_app" {
+		t.Fatalf("unexpected parseWorkspaceURIOrPath: %q", got)
+	}
+	if got := parseWorkspaceURIOrPath("file://C:/work/proj"); got != "/mnt/c/work/proj" {
+		t.Fatalf("unexpected double-slash drive URI parse: %q", got)
+	}
+	if got := parseWorkspaceURIOrPath("file://C:/"); got != "/mnt/c" {
+		t.Fatalf("unexpected double-slash drive root URI parse: %q", got)
+	}
+	if got := parseWorkspaceURIOrPath("file://wsl.localhost/Ubuntu/%2e%2e/%2e%2e/home/u/other-proj"); got != "" {
+		t.Fatalf("expected UNC .. escape URI to be rejected, got %q", got)
+	}
+
+	// Server started inside a skipped directory (/tmp/...) must NEVER narrow to another project via initialize
+	skipSrv := NewServer(v, "/tmp/isolated-sandbox")
+	_ = skipSrv.HandleJSON([]byte(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","rootUri":"file:///workspace/acme-app"}}`))
+	if skipSrv.LockedProject() != "personal" {
+		t.Fatalf("expected skip-dir server to refuse initialize narrowing, got %s", skipSrv.LockedProject())
 	}
 }
