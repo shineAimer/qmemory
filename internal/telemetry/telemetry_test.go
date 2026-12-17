@@ -1,0 +1,165 @@
+package telemetry
+
+import (
+	"bytes"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+	"unicode/utf8"
+)
+
+func TestAppendRedactsAndLimitsText(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "vault")
+	path := LogPath(root)
+	if want := filepath.Join(filepath.Dir(root), "events.jsonl"); path != want {
+		t.Fatalf("LogPath = %q, want %q", path, want)
+	}
+	ev := Event{
+		Kind:  "mcp_search",
+		Query: "token=hidden-query\r\n" + strings.Repeat("检", 130),
+		Error: "<private>hidden\nerror</private>\n" + strings.Repeat("错", 210),
+	}
+	if err := Append(root, ev); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0600 {
+		t.Fatalf("log permissions = %o", info.Mode().Perm())
+	}
+	events, err := ReadWindow(root, time.Time{})
+	if err != nil || len(events) != 1 {
+		t.Fatalf("ReadWindow = %+v, %v", events, err)
+	}
+	got := events[0]
+	if got.TS.IsZero() {
+		t.Fatal("missing timestamp")
+	}
+	for _, field := range []struct {
+		value string
+		limit int
+	}{{got.Query, 120}, {got.Error, 200}} {
+		if !strings.HasPrefix(field.value, "[REDACTED] ") ||
+			strings.ContainsAny(field.value, "\r\n") ||
+			utf8.RuneCountInString(field.value) != field.limit {
+			t.Errorf("unexpected cleaned text %q", field.value)
+		}
+	}
+}
+
+func TestRotationAndReadWindow(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "vault")
+	now := time.Now().UTC()
+	for _, ev := range []Event{
+		{TS: now.Add(-time.Second), Kind: "older"},
+		{TS: now, Kind: "boundary"},
+	} {
+		if err := Append(root, ev); err != nil {
+			t.Fatal(err)
+		}
+	}
+	path := LogPath(root)
+	file, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := file.Write(append(bytes.Repeat([]byte("!"), maxLogBytes), '\n')); err != nil {
+		file.Close()
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := Append(root, Event{TS: now.Add(time.Second), Kind: "latest"}); err != nil {
+		t.Fatal(err)
+	}
+	events, err := ReadWindow(root, now)
+	if err != nil || len(events) != 2 || events[0].Kind != "boundary" || events[1].Kind != "latest" {
+		t.Fatalf("ReadWindow = %+v, %v", events, err)
+	}
+}
+
+func TestConcurrentAppends(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "vault")
+	const writers = 12
+	var group sync.WaitGroup
+	for range writers {
+		group.Add(1)
+		go func() {
+			defer group.Done()
+			if err := Append(root, Event{Kind: "mcp_read"}); err != nil {
+				t.Error(err)
+			}
+		}()
+	}
+	group.Wait()
+	events, err := ReadWindow(root, time.Time{})
+	if err != nil || len(events) != writers {
+		t.Fatalf("got %d events, err = %v", len(events), err)
+	}
+}
+
+func TestAppendTimesOutUnderContention(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "vault")
+	lock, err := os.OpenFile(filepath.Join(filepath.Dir(root), ".events.lock"), os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		t.Fatal(err)
+	}
+	if err := Append(root, Event{Kind: "mcp_read"}); err == nil || !strings.Contains(err.Error(), "timed out") {
+		t.Fatalf("expected lock timeout, got %v", err)
+	}
+	if _, err := os.Stat(LogPath(root)); !os.IsNotExist(err) {
+		t.Fatalf("append under contention created the log, stat error = %v", err)
+	}
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_UN); err != nil {
+		t.Fatal(err)
+	}
+	if err := Append(root, Event{Kind: "mcp_read"}); err != nil {
+		t.Fatalf("append after lock release: %v", err)
+	}
+}
+
+func TestSummarize(t *testing.T) {
+	now := time.Now()
+	events := []Event{
+		{Kind: "mcp_initialize", Project: "a", DurationMS: 5},
+		{Kind: "mcp_search", Project: "a", Hits: 3, DurationMS: 7},
+		{Kind: "mcp_search", Project: "a", Query: "missing"},
+		{Kind: "mcp_search", Project: "b", Query: "missing"},
+		{Kind: "mcp_search", Project: "b", Query: "failed", Error: "search failed", TS: now},
+		{Kind: "mcp_read", Project: "b", CardID: "card"},
+		{Kind: "mcp_record", Project: "a", DurationMS: 2},
+		{Kind: "hook", Project: "a", Created: 2, Refined: 1, Superseded: 1, QuotesDropped: 3, DurationMS: 21},
+		{Kind: "hook", Project: "a", Action: "debounced", DurationMS: 90000},
+		{Kind: "hook", Project: "b", Action: "skipped", DurationMS: 6},
+		{Kind: "hook", Project: "b", Action: "error", Error: "hook failed", TS: now.Add(time.Second)},
+	}
+	got := Summarize(events, 7)
+	mcp, hook := got.MCP, got.Hook
+	if got.Days != 7 || mcp.Handshakes != 1 || mcp.Searches != 4 || mcp.Hits != 1 || mcp.HitRate != 0.25 ||
+		mcp.Reads != 1 || mcp.Writes != 1 || mcp.AvgMS != 2 {
+		t.Errorf("unexpected MCP summary %+v", mcp)
+	}
+	if hook.Created != 2 || hook.Refined != 1 || hook.Superseded != 1 || hook.QuotesDropped != 3 ||
+		hook.Debounced != 1 || hook.Skipped != 1 || hook.Errors != 1 || hook.AvgMS != 9 {
+		t.Errorf("unexpected hook summary %+v", hook)
+	}
+	if got.ByProject["a"].MCP.HitRate != 0.5 || got.ByProject["b"].Hook.Errors != 1 {
+		t.Errorf("unexpected project summary %+v", got.ByProject)
+	}
+	if len(got.TopReadCards) != 1 || got.TopReadCards[0] != (Count{Value: "card", Count: 1}) ||
+		len(got.TopZeroHitQueries) != 1 || got.TopZeroHitQueries[0] != (Count{Value: "missing", Count: 2}) ||
+		len(got.RecentErrors) != 2 || got.RecentErrors[0].Error != "hook failed" {
+		t.Errorf("unexpected rankings or errors %+v", got)
+	}
+}

@@ -715,6 +715,7 @@ func (v *Vault) UpsertCard(in Card, supersede bool, now time.Time) (*Card, error
 			return nil, err
 		}
 		in.FilePath = targetAbs
+		in.LastAction = "refined"
 		return &in, nil
 	}
 
@@ -722,7 +723,9 @@ func (v *Vault) UpsertCard(in Card, supersede bool, now time.Time) (*Card, error
 		in.ID = GenerateCardID(in.Type, in.Project, in.TopicKey, now)
 	}
 
+	action := "created"
 	if hasExisting && supersede {
+		action = "superseded"
 		if oldRaw, readErr := os.ReadFile(oldAbs); readErr == nil {
 			oldCard := ParseCardMarkdown(string(oldRaw), existID, in.Project)
 			oldCard.Status = StatusSuperseded
@@ -751,6 +754,7 @@ func (v *Vault) UpsertCard(in Card, supersede bool, now time.Time) (*Card, error
 		return nil, err
 	}
 	in.FilePath = targetAbs
+	in.LastAction = action
 	return &in, nil
 }
 
@@ -1138,6 +1142,121 @@ ON CONFLICT(session_key) DO UPDATE SET
 	processed_at = excluded.processed_at`,
 		sessionKey, source, SanitizeProjectSlug(project), filePath, contentHash, cardsCreated, time.Now().UTC().Format(time.RFC3339))
 	return err
+}
+
+// LastSessionProcessedAt returns the last UTC timestamp when sessionKey was ingested.
+func (v *Vault) LastSessionProcessedAt(sessionKey string) (time.Time, bool) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	var ts string
+	if err := v.db.QueryRow(`SELECT processed_at FROM ingested_sessions WHERE session_key = ?`, sessionKey).Scan(&ts); err != nil {
+		return time.Time{}, false
+	}
+	parsed, err := time.Parse(time.RFC3339, strings.TrimSpace(ts))
+	if err != nil {
+		return time.Time{}, false
+	}
+	return parsed, true
+}
+
+// HealthReport summarizes vault hygiene findings for `qmemory report`.
+type HealthReport struct {
+	SyncedDrift     int           `json:"synced_drift"`
+	StaleDiscussed  []Card        `json:"stale_discussed,omitempty"`
+	DuplicateTitles []string      `json:"duplicate_titles,omitempty"`
+	ActiveRules     []Card        `json:"active_rules,omitempty"`
+	Projects        []ProjectStat `json:"projects,omitempty"`
+	TotalSessions   int           `json:"total_sessions"`
+}
+
+// HealthCheck syncs Markdown files and detects stale discussed cards, duplicate active titles, and active rules.
+func (v *Vault) HealthCheck(staleDiscussedDays int, now time.Time) (*HealthReport, error) {
+	if staleDiscussedDays <= 0 {
+		staleDiscussedDays = 14
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	drift, err := v.syncLocked()
+	if err != nil {
+		return nil, err
+	}
+
+	rep := &HealthReport{SyncedDrift: drift}
+
+	pRows, err := v.db.Query(`
+SELECT project,
+       SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END) AS active_cnt,
+       SUM(CASE WHEN status != 'active' THEN 1 ELSE 0 END) AS sup_cnt
+FROM cards
+GROUP BY project
+ORDER BY project ASC`)
+	if err != nil {
+		return nil, err
+	}
+	for pRows.Next() {
+		var s ProjectStat
+		if err := pRows.Scan(&s.Project, &s.Active, &s.Superseded); err != nil {
+			_ = pRows.Close()
+			return nil, err
+		}
+		rep.Projects = append(rep.Projects, s)
+	}
+	_ = pRows.Close()
+	_ = v.db.QueryRow(`SELECT COUNT(*) FROM ingested_sessions`).Scan(&rep.TotalSessions)
+
+	rows, err := v.db.Query(`
+SELECT id, project, topic_key, type, maturity, title, updated_at, rel_path
+FROM cards
+WHERE status = 'active'
+ORDER BY project ASC, updated_at DESC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	cutoff := now.Add(-time.Duration(staleDiscussedDays) * 24 * time.Hour)
+	titleCounts := make(map[string]int)
+	titleLabels := make(map[string]string)
+
+	for rows.Next() {
+		var c Card
+		var ct, mat, rel string
+		if err := rows.Scan(&c.ID, &c.Project, &c.TopicKey, &ct, &mat, &c.Title, &c.UpdatedAt, &rel); err != nil {
+			return nil, err
+		}
+		c.Type = CardType(ct)
+		c.Maturity = CardMaturity(mat)
+		c.Status = StatusActive
+		c.FilePath = filepath.Join(v.root, filepath.FromSlash(rel))
+
+		if c.Maturity == MaturityDiscussed {
+			if ts, pErr := time.Parse(time.RFC3339, strings.TrimSpace(c.UpdatedAt)); pErr == nil && ts.Before(cutoff) {
+				rep.StaleDiscussed = append(rep.StaleDiscussed, c)
+			}
+		}
+		if c.Type == TypeRule || c.Type == TypeCorrection {
+			rep.ActiveRules = append(rep.ActiveRules, c)
+		}
+		norm := normalizeTitleForMatch(c.Title)
+		if utf8.RuneCountInString(norm) >= 4 {
+			k := c.Project + "|" + string(c.Type) + "|" + norm
+			titleCounts[k]++
+			titleLabels[k] = fmt.Sprintf("%s (%s): %s", c.Project, c.Type, c.Title)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	for k, n := range titleCounts {
+		if n > 1 {
+			rep.DuplicateTitles = append(rep.DuplicateTitles, fmt.Sprintf("%s (×%d)", titleLabels[k], n))
+		}
+	}
+	sort.Strings(rep.DuplicateTitles)
+	return rep, nil
 }
 
 // ReadProjectIndexFast reads the atomic `<project>/INDEX.md` snapshot directly from disk

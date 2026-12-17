@@ -1,14 +1,19 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"qmemory/internal/ingest"
 	"qmemory/internal/store"
+	"qmemory/internal/telemetry"
 )
 
 func TestParseHookPayloadGuards(t *testing.T) {
@@ -104,5 +109,164 @@ func TestLocateTranscriptInRootsAndHookLogRedaction(t *testing.T) {
 	isWorker, err := runHook(context.Background(), []string{"--async", "--vault", vaultDir, "--file", target, "--cwd", "/tmp/skip-sandbox"})
 	if isWorker || err != nil {
 		t.Fatalf("runHook --async: isWorker=%t err=%v", isWorker, err)
+	}
+}
+
+func TestDebounceHookWorkerTrailingEdgeCoalescing(t *testing.T) {
+	vaultDir := filepath.Join(t.TempDir(), "vault")
+	if err := os.MkdirAll(vaultDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	var wg sync.WaitGroup
+	var firstProceed, secondProceed bool
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		firstProceed, _, _ = debounceHookWorker(context.Background(), vaultDir, "codex:rapid-sess", 90*time.Millisecond, now, false)
+	}()
+	time.Sleep(25 * time.Millisecond)
+	go func() {
+		defer wg.Done()
+		secondProceed, _, _ = debounceHookWorker(context.Background(), vaultDir, "codex:rapid-sess", 90*time.Millisecond, now.Add(25*time.Millisecond), false)
+	}()
+	wg.Wait()
+
+	if firstProceed {
+		t.Fatal("expected first overlapping hook worker to be debounced")
+	}
+	if !secondProceed {
+		t.Fatal("expected newest trailing-edge hook worker to proceed")
+	}
+
+	// Verify fail-open when debounce directory is not writable (must never silently drop final turn)
+	roBase := t.TempDir()
+	roVault := filepath.Join(roBase, "vault")
+	if err := os.MkdirAll(filepath.Join(roBase, "debounce"), 0o500); err != nil {
+		t.Fatal(err)
+	}
+	defer os.Chmod(filepath.Join(roBase, "debounce"), 0o700)
+	if proceed, waited, cancelled := debounceHookWorker(context.Background(), roVault, "codex:ro-sess", 90*time.Millisecond, time.Now(), false); !proceed || waited || cancelled {
+		t.Fatalf("expected fail-open on read-only debounce dir, got proceed=%t waited=%t cancelled=%t", proceed, waited, cancelled)
+	}
+
+	// Verify per-session ingest lock prevents concurrent double-ingest near cooldown boundary
+	unlock, busy := tryLockSessionIngest(vaultDir, "codex:double-sess")
+	if busy || unlock == nil {
+		t.Fatal("expected first session lock acquisition to succeed")
+	}
+	if _, busy2 := tryLockSessionIngest(vaultDir, "codex:double-sess"); !busy2 {
+		unlock()
+		t.Fatal("expected second concurrent session lock to report busy=true")
+	}
+	unlock()
+	if unlock3, busy3 := tryLockSessionIngest(vaultDir, "codex:double-sess"); busy3 || unlock3 == nil {
+		t.Fatal("expected lock acquisition to succeed after release")
+	} else {
+		unlock3()
+	}
+
+	// Verify busy+MarkSessionIngested combination: worker C arriving while worker B holds lock
+	// waits once, sees B finished and new turns arrived, and acquires lock without dropping final turns.
+	v, err := store.OpenVault(vaultDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+
+	sKey := "codex:busy-combo"
+	recOld := &ingest.SessionRecord{
+		Source: "codex", SessionID: "busy-combo",
+		Turns: []ingest.Turn{{UserText: "turn one user question", FinalAnswer: "turn one answer"}},
+	}
+	recNew := &ingest.SessionRecord{
+		Source: "codex", SessionID: "busy-combo",
+		Turns: []ingest.Turn{
+			{UserText: "turn one user question", FinalAnswer: "turn one answer"},
+			{UserText: "turn two new decision", FinalAnswer: "turn two confirmed"},
+		},
+	}
+	unlockB, busyB := tryLockSessionIngest(vaultDir, sKey)
+	if busyB || unlockB == nil {
+		t.Fatal("worker B failed to acquire lock")
+	}
+	go func() {
+		time.Sleep(30 * time.Millisecond)
+		_ = v.MarkSessionIngested(sKey, "codex", "demo", "/tmp/x.jsonl", hookDigest("demo", recOld), 1)
+		unlockB()
+	}()
+	unlockC, latestRec, _, action := acquireHookSessionLock(
+		context.Background(), v, "demo", sKey, 80*time.Millisecond, recOld, hookDigest("demo", recOld),
+		func() (*ingest.SessionRecord, error) { return recNew, nil },
+	)
+	if action != "proceed" || unlockC == nil || len(latestRec.Turns) != 2 {
+		t.Fatalf("expected worker C to proceed with latest 2-turn transcript after busy wait, got action=%q turns=%d", action, len(latestRec.Turns))
+	}
+	unlockC()
+}
+
+func TestRunReportJSONAndAgentsDrift(t *testing.T) {
+	base := t.TempDir()
+	vaultDir := filepath.Join(base, "vault")
+	v, err := store.OpenVault(vaultDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldTime := time.Now().UTC().Add(-20 * 24 * time.Hour)
+	_, err = v.UpsertCard(store.Card{
+		Project: "acme-app", TopicKey: "rule/old-flow", Type: store.TypeRule, Maturity: store.MaturityVerified,
+		Title: "旧版原型流程红线", Conclusion: "先改原型",
+	}, false, oldTime)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = v.UpsertCard(store.Card{
+		Project: "acme-app", TopicKey: "bug/stale-draft", Type: store.TypeBugfix, Maturity: store.MaturityDiscussed,
+		Title: "陈年未验证排查", Conclusion: "待确认",
+	}, false, oldTime)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = v.Close()
+
+	// Seed telemetry events
+	_ = telemetry.Append(vaultDir, telemetry.Event{Kind: "mcp_search", Project: "acme-app", Query: "原型", Hits: 1, Hit: true, DurationMS: 3})
+	_ = telemetry.Append(vaultDir, telemetry.Event{Kind: "mcp_search", Project: "acme-app", Query: "不存在的词", Hits: 0, Hit: false, DurationMS: 2})
+	_ = telemetry.Append(vaultDir, telemetry.Event{Kind: "hook", Project: "acme-app", Action: "debounced", DurationMS: 5})
+
+	// Create fake workspace with a newer AGENTS.md
+	projDir := filepath.Join(base, "acme-app")
+	if err := os.MkdirAll(projDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(projDir, "AGENTS.md"), []byte("# Rules\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var jsonBuf bytes.Buffer
+	if err := runReportTo([]string{"--vault", vaultDir, "--cwd", projDir, "--days", "7", "--stale-days", "14", "--json"}, &jsonBuf); err != nil {
+		t.Fatalf("runReport --json: %v", err)
+	}
+	var parsed fullReport
+	if err := json.Unmarshal(jsonBuf.Bytes(), &parsed); err != nil {
+		t.Fatalf("unmarshal report json: %v\n%s", err, jsonBuf.String())
+	}
+	if parsed.Telemetry.MCP.Searches != 2 || parsed.Telemetry.MCP.Hits != 1 || parsed.Telemetry.Hook.Debounced != 1 {
+		t.Fatalf("unexpected telemetry summary: %+v", parsed.Telemetry)
+	}
+	if len(parsed.Health.StaleDiscussed) != 1 {
+		t.Fatalf("expected 1 stale discussed card, got %d", len(parsed.Health.StaleDiscussed))
+	}
+	drift := detectAgentsMDDriftAt("acme-app", projDir, parsed.Health.ActiveRules)
+	if len(drift) != 1 || drift[0].Title != "旧版原型流程红线" {
+		t.Fatalf("expected 1 AGENTS.md drift item, got %+v", drift)
+	}
+
+	var textBuf bytes.Buffer
+	if err := runReportTo([]string{"--vault", vaultDir, "--cwd", projDir, "--days", "7"}, &textBuf); err != nil {
+		t.Fatalf("runReport text: %v", err)
+	}
+	if !strings.Contains(textBuf.String(), "命中率 50.0%") || !strings.Contains(textBuf.String(), "陈年未验证排查") {
+		t.Fatalf("unexpected report text output:\n%s", textBuf.String())
 	}
 }

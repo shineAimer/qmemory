@@ -280,18 +280,33 @@ func Run(ctx context.Context, vault *store.Vault, ext *extract.Extractor, opts O
 	return rep, nil
 }
 
+// IngestStats breaks down card mutations from a single distilled session.
+type IngestStats struct {
+	Created       int
+	Refined       int
+	Superseded    int
+	QuotesDropped int
+}
+
 // IngestSingleSession runs 4-question distillation on one parsed SessionRecord and writes resulting Markdown cards.
 func IngestSingleSession(ctx context.Context, vault *store.Vault, ext *extract.Extractor, project, filePath string, rec *ingest.SessionRecord) (saved int, superseded int, dropped int, err error) {
+	st, err := IngestSingleSessionDetailed(ctx, vault, ext, project, filePath, rec)
+	return st.Created + st.Refined + st.Superseded, st.Superseded, st.QuotesDropped, err
+}
+
+// IngestSingleSessionDetailed runs 4-question distillation and returns separate created/refined/superseded counts.
+func IngestSingleSessionDetailed(ctx context.Context, vault *store.Vault, ext *extract.Extractor, project, filePath string, rec *ingest.SessionRecord) (IngestStats, error) {
+	var stats IngestStats
 	existing, err := vault.ActiveCards(project)
 	if err != nil {
-		return 0, 0, 0, err
+		return stats, err
 	}
 
 	res, err := ext.Extract(ctx, project, rec, existing)
 	if err != nil {
-		return 0, 0, 0, err
+		return stats, err
 	}
-	dropped = res.DroppedQuote
+	stats.QuotesDropped = res.DroppedQuote
 
 	ts := rec.StartedAt
 	if ts.IsZero() {
@@ -308,7 +323,7 @@ func IngestSingleSession(ctx context.Context, vault *store.Vault, ext *extract.E
 	}
 
 	if res.Action != "save" || len(res.Items) == 0 {
-		return 0, 0, dropped, nil
+		return stats, nil
 	}
 
 	sourceTag := fmt.Sprintf("%s:%s", rec.Source, shortenID(rec.SessionID))
@@ -334,14 +349,18 @@ func IngestSingleSession(ctx context.Context, vault *store.Vault, ext *extract.E
 		}
 		written, upErr := vault.UpsertCard(card, isSupersede, ts)
 		if upErr != nil {
-			return saved, superseded, dropped, upErr
+			return stats, upErr
 		}
-		saved++
-		if written.Supersedes != "" && isSupersede {
-			superseded++
+		switch written.LastAction {
+		case "refined":
+			stats.Refined++
+		case "superseded":
+			stats.Superseded++
+		default:
+			stats.Created++
 		}
 	}
-	return saved, superseded, dropped, nil
+	return stats, nil
 }
 
 func hashSessionTurns(project string, rec *ingest.SessionRecord) string {

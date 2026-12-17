@@ -62,6 +62,7 @@ type Card struct {
 	ExtraBody  string `json:"extra_body,omitempty"`
 	RawBody    string `json:"raw_body,omitempty"`
 	FilePath   string `json:"file_path,omitempty"`
+	LastAction string `json:"last_action,omitempty"`
 }
 
 // HeadingChunk represents a heading-scoped segment of a Markdown card (inspired by tobi/qmd).

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"qmemory/internal/store"
+	"qmemory/internal/telemetry"
 )
 
 func TestMCPProjectJailAndFraming(t *testing.T) {
@@ -92,6 +93,16 @@ func TestMCPProjectJailAndFraming(t *testing.T) {
 	}
 	if !strings.Contains(string(initAfter), "锁定CWD范围") || !strings.Contains(string(initAfter), "AGENTS.md") || strings.Contains(string(initAfter), "115200") {
 		t.Fatalf("expected project L1 INDEX.md landmark + AGENTS.md precedence in initialize instructions without cross-project leak: %s", string(initAfter))
+	}
+
+	// Verify MCP telemetry events were recorded to events.jsonl
+	evs, err := telemetry.ReadWindow(dir, time.Now().Add(-time.Hour))
+	if err != nil {
+		t.Fatalf("ReadWindow: %v", err)
+	}
+	sum := telemetry.Summarize(evs, 7)
+	if sum.MCP.Handshakes < 2 || sum.MCP.Searches != 1 || sum.MCP.Hits != 1 || sum.MCP.Reads != 1 || sum.MCP.Writes != 1 {
+		t.Fatalf("unexpected MCP telemetry summary: %+v", sum.MCP)
 	}
 }
 

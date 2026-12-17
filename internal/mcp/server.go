@@ -13,6 +13,7 @@ import (
 
 	"qmemory/internal/ingest"
 	"qmemory/internal/store"
+	"qmemory/internal/telemetry"
 )
 
 // Server implements a project-jailed stdio MCP server exposing 3 progressive-disclosure tools.
@@ -112,17 +113,18 @@ func (s *Server) AllowedScope() []string { return append([]string(nil), s.allowe
 // buildInitializeInstructions embeds the L1 compact (<500 token) INDEX.md landmark
 // directly into MCP initialize handshake instructions so every connected model
 // sees active project redlines & card IDs at zero extra tool-call cost (Prompt-Cache friendly).
-func (s *Server) buildInitializeInstructions() string {
+func (s *Server) buildInitializeInstructions() (string, int) {
 	var b strings.Builder
 	b.WriteString(fmt.Sprintf(
 		"QMemory 本地知识库（当前硬锁定范围：%s）。涉及历史业务规则、架构决定、跨模型交接或曾踩坑模块时，先对照下方路标，按 ID 调 memory_read 读 Markdown 原件，或用 memory_search 检索关键词；用户明确拍板新决定/纠正时调 memory_record。优先级铁律：用户当前最新指令、仓库现行 AGENTS.md 与最新源码实现高于历史知识卡；若旧知识卡与现行规范或最新代码冲突，以现行规范为准，并可用 memory_record(supersede=true) 归档过期旧卡。",
 		strings.Join(s.allowedScope, " + "),
 	))
-	if idx := s.vault.ReadProjectIndexFast(s.lockedProject); idx != "" {
+	idx := s.vault.ReadProjectIndexFast(s.lockedProject)
+	if idx != "" {
 		b.WriteString("\n\n")
 		b.WriteString(idx)
 	}
-	return b.String()
+	return b.String(), len(idx)
 }
 
 type rpcRequest struct {
@@ -251,6 +253,7 @@ func (s *Server) HandleJSON(raw []byte) []byte {
 func (s *Server) dispatch(method string, params json.RawMessage) (any, *rpcError) {
 	switch method {
 	case "initialize":
+		start := time.Now()
 		var p struct {
 			ProtocolVersion  string `json:"protocolVersion"`
 			RootURI          string `json:"rootUri"`
@@ -270,7 +273,14 @@ func (s *Server) dispatch(method string, params json.RawMessage) (any, *rpcError
 		if p.ProtocolVersion == "2025-03-26" || p.ProtocolVersion == "2025-06-18" {
 			proto = p.ProtocolVersion
 		}
-		instr := s.buildInitializeInstructions()
+		instr, idxBytes := s.buildInitializeInstructions()
+		_ = telemetry.Append(s.vault.Root(), telemetry.Event{
+			Kind:       "mcp_initialize",
+			Project:    s.lockedProject,
+			Hit:        idxBytes > 0,
+			IndexBytes: idxBytes,
+			DurationMS: time.Since(start).Milliseconds(),
+		})
 		return map[string]any{
 			"protocolVersion": proto,
 			"capabilities": map[string]any{
@@ -417,6 +427,7 @@ func (s *Server) toolDefinitions() []map[string]any {
 func (s *Server) callTool(name string, rawArgs json.RawMessage) map[string]any {
 	switch name {
 	case "memory_search":
+		start := time.Now()
 		var args struct {
 			Query           string `json:"query"`
 			Limit           int    `json:"limit"`
@@ -428,12 +439,24 @@ func (s *Server) callTool(name string, rawArgs json.RawMessage) map[string]any {
 			}
 		}
 		res, err := s.vault.Search(s.allowedScope, args.Query, args.Limit, args.IncludeArchived)
+		ev := telemetry.Event{
+			Kind:       "mcp_search",
+			Project:    s.lockedProject,
+			Query:      args.Query,
+			DurationMS: time.Since(start).Milliseconds(),
+		}
 		if err != nil {
+			ev.Error = err.Error()
+			_ = telemetry.Append(s.vault.Root(), ev)
 			return toolError("检索失败: " + err.Error())
 		}
+		ev.Hits = len(res.Hits)
+		ev.Hit = len(res.Hits) > 0
+		_ = telemetry.Append(s.vault.Root(), ev)
 		return toolJSON(res)
 
 	case "memory_read":
+		start := time.Now()
 		var args struct {
 			ID             string `json:"id"`
 			IncludeHistory bool   `json:"include_history"`
@@ -442,15 +465,28 @@ func (s *Server) callTool(name string, rawArgs json.RawMessage) map[string]any {
 			return toolError("必须提供有效的卡片 id")
 		}
 		res, err := s.vault.ReadCard(s.allowedScope, args.ID, args.IncludeHistory)
+		ev := telemetry.Event{
+			Kind:       "mcp_read",
+			Project:    s.lockedProject,
+			CardID:     strings.TrimSpace(args.ID),
+			DurationMS: time.Since(start).Milliseconds(),
+		}
 		if err != nil {
 			if errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrAccessDenied) {
+				ev.Error = "not_found_or_denied"
+				_ = telemetry.Append(s.vault.Root(), ev)
 				return toolError(fmt.Sprintf("未在当前授权范围（%s）找到卡片 %s", strings.Join(s.allowedScope, "+"), args.ID))
 			}
+			ev.Error = err.Error()
+			_ = telemetry.Append(s.vault.Root(), ev)
 			return toolError("读取失败: " + err.Error())
 		}
+		ev.Hit = true
+		_ = telemetry.Append(s.vault.Root(), ev)
 		return toolJSON(res)
 
 	case "memory_record":
+		start := time.Now()
 		var args struct {
 			Type       string `json:"type"`
 			TopicKey   string `json:"topic_key"`
@@ -491,9 +527,20 @@ func (s *Server) callTool(name string, rawArgs json.RawMessage) map[string]any {
 			Excluded:   excl,
 			Sources:    []string{"mcp:manual"},
 		}, args.Supersede, time.Now().UTC())
+		ev := telemetry.Event{
+			Kind:       "mcp_record",
+			Project:    targetProj,
+			DurationMS: time.Since(start).Milliseconds(),
+		}
 		if err != nil {
+			ev.Error = err.Error()
+			_ = telemetry.Append(s.vault.Root(), ev)
 			return toolError("写入知识卡失败: " + err.Error())
 		}
+		ev.CardID = card.ID
+		ev.Action = card.LastAction
+		ev.Hit = true
+		_ = telemetry.Append(s.vault.Root(), ev)
 		return toolJSON(map[string]any{
 			"id":         card.ID,
 			"project":    card.Project,

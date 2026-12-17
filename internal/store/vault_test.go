@@ -413,3 +413,68 @@ func TestUpsertCardMatchesNormalizedTitleWithinProject(t *testing.T) {
 		t.Fatalf("cross-type title match overwrote rule card: rule=%+v bug=%+v", ruleCard, bugCard)
 	}
 }
+
+func TestVaultLastActionSessionTimestampAndHealthCheck(t *testing.T) {
+	v, err := OpenVault(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+
+	base := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	c1, err := v.UpsertCard(Card{
+		Project: "demo", TopicKey: "t/one", Type: TypeDecision, Maturity: MaturityDiscussed,
+		Title: "长期未确认草稿", Conclusion: "待定",
+	}, false, base)
+	if err != nil || c1.LastAction != "created" {
+		t.Fatalf("expected created, got %+v err=%v", c1, err)
+	}
+	c2, err := v.UpsertCard(Card{
+		Project: "demo", TopicKey: "t/one", Type: TypeDecision, Maturity: MaturityDiscussed,
+		Title: "长期未确认草稿", Conclusion: "补充",
+	}, false, base.Add(time.Hour))
+	if err != nil || c2.LastAction != "refined" {
+		t.Fatalf("expected refined, got %+v err=%v", c2, err)
+	}
+	c3, err := v.UpsertCard(Card{
+		Project: "demo", TopicKey: "t/one", Type: TypeDecision, Maturity: MaturityConfirmed,
+		Title: "长期未确认草稿", Conclusion: "已拍板",
+	}, true, base.Add(2*time.Hour))
+	if err != nil || c3.LastAction != "superseded" {
+		t.Fatalf("expected superseded, got %+v err=%v", c3, err)
+	}
+
+	// Add an old discussed card (20 days old relative to now) and an active rule
+	_, err = v.UpsertCard(Card{
+		Project: "demo", TopicKey: "t/old-draft", Type: TypeBugfix, Maturity: MaturityDiscussed,
+		Title: "陈年未验证排查", Conclusion: "仅讨论",
+	}, false, base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = v.UpsertCard(Card{
+		Project: "demo", TopicKey: "t/rule", Type: TypeRule, Maturity: MaturityVerified,
+		Title: "核心红线示例", Conclusion: "必须遵守",
+	}, false, base)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := v.MarkSessionIngested("codex:sess-1", "codex", "demo", "/tmp/a.jsonl", "h1", 1); err != nil {
+		t.Fatal(err)
+	}
+	if ts, ok := v.LastSessionProcessedAt("codex:sess-1"); !ok || ts.IsZero() {
+		t.Fatalf("expected valid LastSessionProcessedAt, got %v ok=%t", ts, ok)
+	}
+
+	hr, err := v.HealthCheck(14, base.Add(20*24*time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hr.StaleDiscussed) != 1 || hr.StaleDiscussed[0].Title != "陈年未验证排查" {
+		t.Fatalf("unexpected StaleDiscussed: %+v", hr.StaleDiscussed)
+	}
+	if len(hr.ActiveRules) != 1 || hr.ActiveRules[0].Title != "核心红线示例" {
+		t.Fatalf("unexpected ActiveRules: %+v", hr.ActiveRules)
+	}
+}

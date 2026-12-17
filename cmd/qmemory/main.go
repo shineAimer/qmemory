@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -13,7 +14,9 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"sort"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -22,6 +25,7 @@ import (
 	"qmemory/internal/ingest"
 	"qmemory/internal/mcp"
 	"qmemory/internal/store"
+	"qmemory/internal/telemetry"
 )
 
 func main() {
@@ -60,6 +64,8 @@ func main() {
 		err = runRead(args)
 	case "status":
 		err = runStatus(args)
+	case "report", "doctor":
+		err = runReport(args)
 	case "help", "-h", "--help":
 		printUsage()
 		return
@@ -327,6 +333,173 @@ func appendHookLog(vaultRoot, msg string) {
 	_, _ = f.WriteString(line)
 }
 
+var debounceSeq uint64
+
+func hookDigest(proj string, rec *ingest.SessionRecord) string {
+	h := sha256.New()
+	_, _ = io.WriteString(h, proj+"\n")
+	for _, t := range rec.Turns {
+		_, _ = io.WriteString(h, t.UserText+"\n"+t.FinalAnswer+"\n")
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func sessionHashPrefix(sessionKey string) string {
+	sum := sha256.Sum256([]byte(sessionKey))
+	return hex.EncodeToString(sum[:8])
+}
+
+// tryLockSessionIngest acquires a non-blocking per-session flock so two workers
+// arriving near the cooldown boundary cannot call the LLM concurrently for the same session.
+func tryLockSessionIngest(vaultRoot, sessionKey string) (unlock func(), busy bool) {
+	if strings.TrimSpace(vaultRoot) == "" {
+		return func() {}, false
+	}
+	dir := filepath.Join(filepath.Dir(vaultRoot), "debounce")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return func() {}, false // fail-open
+	}
+	lockPath := filepath.Join(dir, sessionHashPrefix(sessionKey)+".lock")
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return func() {}, false // fail-open
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		_ = f.Close()
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			return nil, true
+		}
+		return func() {}, false // fail-open on unsupported fs
+	}
+	return func() {
+		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+		_ = f.Close()
+	}, false
+}
+
+// debounceHookWorker performs trailing-edge coalescing for rapid turns in the same session:
+// if the session was ingested within `cooldown` (or forceWait is true because another worker
+// is currently calling the LLM for this session), it writes a per-session marker and waits;
+// if a newer hook overwrites the marker while sleeping, the older worker exits cleanly without
+// calling the LLM while the newest worker ingests all accumulated turns once the cooldown ends.
+// If the marker cannot be written (read-only dir / disk full), it fails open so the final turn is never lost.
+func debounceHookWorker(ctx context.Context, vaultRoot, sessionKey string, cooldown time.Duration, lastProcessed time.Time, forceWait bool) (proceed bool, waited bool, cancelled bool) {
+	if cooldown <= 0 || strings.TrimSpace(vaultRoot) == "" {
+		return true, false, false
+	}
+	wait := cooldown
+	if !forceWait {
+		if lastProcessed.IsZero() {
+			return true, false, false
+		}
+		wait = cooldown - time.Since(lastProcessed)
+		if wait <= 0 {
+			return true, false, false
+		}
+	}
+	dir := filepath.Join(filepath.Dir(vaultRoot), "debounce")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return true, false, false // fail-open
+	}
+	markerPath := filepath.Join(dir, sessionHashPrefix(sessionKey)+".tok")
+	token := fmt.Sprintf("%d-%d-%d", os.Getpid(), time.Now().UnixNano(), atomic.AddUint64(&debounceSeq, 1))
+
+	tmp, err := os.CreateTemp(dir, ".tok-*")
+	if err != nil {
+		return true, false, false // fail-open
+	}
+	tmpPath := tmp.Name()
+	_, wErr := tmp.WriteString(token)
+	_ = tmp.Chmod(0o600)
+	_ = tmp.Close()
+	if wErr != nil {
+		_ = os.Remove(tmpPath)
+		return true, false, false // fail-open
+	}
+	if err := os.Rename(tmpPath, markerPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return true, false, false // fail-open
+	}
+
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		if got, rErr := os.ReadFile(markerPath); rErr == nil && string(got) == token {
+			_ = os.Remove(markerPath)
+		}
+		return false, true, true
+	case <-timer.C:
+	}
+
+	got, readErr := os.ReadFile(markerPath)
+	if readErr != nil || string(got) != token {
+		return false, true, false
+	}
+	_ = os.Remove(markerPath)
+	return true, true, false
+}
+
+// acquireHookSessionLock coordinates per-session locking and trailing-edge cooldown waiting.
+// If another worker is mid-LLM-call (busy) or the session was recently ingested within cooldown,
+// it waits once via debounceHookWorker, re-parses the latest transcript (when parseFn is non-nil),
+// re-checks IsSessionIngested, and acquires the lock without sleeping a second cooldown once waited.
+func acquireHookSessionLock(
+	ctx context.Context,
+	vault *store.Vault,
+	proj, sKey string,
+	cooldown time.Duration,
+	rec *ingest.SessionRecord,
+	digest string,
+	reparse func() (*ingest.SessionRecord, error),
+) (unlock func(), latestRec *ingest.SessionRecord, latestDigest string, action string) {
+	latestRec = rec
+	latestDigest = digest
+	waitedOnce := false
+
+	for attempt := 0; attempt < 3; attempt++ {
+		unlockFn, busy := tryLockSessionIngest(vault.Root(), sKey)
+		var lastAt time.Time
+		needWait := busy
+		forceWait := busy
+		if !busy {
+			if !waitedOnce && cooldown > 0 {
+				if ts, ok := vault.LastSessionProcessedAt(sKey); ok && time.Since(ts) < cooldown {
+					needWait = true
+					lastAt = ts
+				}
+			}
+			if !needWait {
+				return unlockFn, latestRec, latestDigest, "proceed"
+			}
+			unlockFn()
+		}
+		if cooldown <= 0 {
+			return nil, latestRec, latestDigest, "debounced"
+		}
+		proceed, waited, cancelled := debounceHookWorker(ctx, vault.Root(), sKey, cooldown, lastAt, forceWait)
+		if cancelled {
+			return nil, latestRec, latestDigest, "cancelled"
+		}
+		if !proceed {
+			return nil, latestRec, latestDigest, "debounced"
+		}
+		if waited {
+			waitedOnce = true
+			if reparse != nil {
+				if fresh, rErr := reparse(); rErr == nil && !extract.ShouldPreSkip(fresh) {
+					latestRec = fresh
+					latestDigest = hookDigest(proj, latestRec)
+				}
+			}
+			if already, aErr := vault.IsSessionIngested(sKey, latestDigest); aErr == nil && already {
+				return nil, latestRec, latestDigest, "already"
+			}
+		}
+	}
+	return nil, latestRec, latestDigest, "debounced"
+}
+
 func runHook(ctx context.Context, args []string) (isWorker bool, err error) {
 	fs := flag.NewFlagSet("hook", flag.ContinueOnError)
 	vaultDir := fs.String("vault", "", "Vault directory")
@@ -334,6 +507,7 @@ func runHook(ctx context.Context, args []string) (isWorker bool, err error) {
 	cwdFlag := fs.String("cwd", "", "Optional working directory hint")
 	asyncFlag := fs.Bool("async", false, "Detach background worker immediately (<20ms) so Stop hooks never block")
 	workerFlag := fs.Bool("worker", false, "Internal detached background worker mode")
+	debounceFlag := fs.Duration("debounce", -1, "Per-session trailing-edge cooldown in worker mode (defaults to 90s for --worker, 0 otherwise)")
 	if err := fs.Parse(args); err != nil {
 		return false, err
 	}
@@ -363,6 +537,9 @@ func runHook(ctx context.Context, args []string) (isWorker bool, err error) {
 		}
 		if strings.TrimSpace(*vaultDir) != "" {
 			childArgs = append(childArgs, "--vault", strings.TrimSpace(*vaultDir))
+		}
+		if *debounceFlag >= 0 {
+			childArgs = append(childArgs, "--debounce", debounceFlag.String())
 		}
 		cmd := exec.Command(exe, childArgs...)
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
@@ -398,25 +575,81 @@ func runHook(ctx context.Context, args []string) (isWorker bool, err error) {
 	}
 	defer vault.Close()
 
-	h := sha256.New()
-	_, _ = io.WriteString(h, proj+"\n")
-	for _, t := range rec.Turns {
-		_, _ = io.WriteString(h, t.UserText+"\n"+t.FinalAnswer+"\n")
-	}
-	digest := hex.EncodeToString(h.Sum(nil))
+	digest := hookDigest(proj, rec)
 	sKey := fmt.Sprintf("%s:%s", rec.Source, rec.SessionID)
 	if already, err := vault.IsSessionIngested(sKey, digest); err == nil && already {
 		return *workerFlag, nil
 	}
 
+	cooldown := *debounceFlag
+	if cooldown < 0 {
+		if *workerFlag {
+			cooldown = 90 * time.Second
+		} else {
+			cooldown = 0
+		}
+	}
+
+	reparse := func() (*ingest.SessionRecord, error) {
+		fresh, rErr := ingest.ParseTranscript(tPath)
+		if rErr != nil {
+			return nil, rErr
+		}
+		if fresh.CWD == "" && cwdHint != "" {
+			fresh.CWD = cwdHint
+		}
+		return fresh, nil
+	}
+	unlockSession, latestRec, latestDigest, lockAction := acquireHookSessionLock(ctx, vault, proj, sKey, cooldown, rec, digest, reparse)
+	if lockAction != "proceed" || unlockSession == nil {
+		if lockAction == "debounced" {
+			_ = telemetry.Append(vault.Root(), telemetry.Event{
+				Kind:       "hook",
+				Project:    proj,
+				SessionKey: sKey,
+				Action:     "debounced",
+			})
+		}
+		return *workerFlag, nil
+	}
+	defer unlockSession()
+	rec = latestRec
+	digest = latestDigest
+
+	llmStart := time.Now()
 	ext := extract.NewExtractor(extract.ConfigFromEnv())
-	saved, _, _, err := backfill.IngestSingleSession(ctx, vault, ext, proj, tPath, rec)
+	st, err := backfill.IngestSingleSessionDetailed(ctx, vault, ext, proj, tPath, rec)
+	durMS := time.Since(llmStart).Milliseconds()
 	if err != nil {
 		appendHookLog(vault.Root(), fmt.Sprintf("hook_error session=%s project=%s err=%v", sKey, proj, err))
+		_ = telemetry.Append(vault.Root(), telemetry.Event{
+			Kind:       "hook",
+			Project:    proj,
+			SessionKey: sKey,
+			Action:     "error",
+			DurationMS: durMS,
+			Error:      err.Error(),
+		})
 		return *workerFlag, err
 	}
-	markErr := vault.MarkSessionIngested(sKey, rec.Source, proj, tPath, digest, saved)
-	appendHookLog(vault.Root(), fmt.Sprintf("hook_ok session=%s project=%s cards_saved=%d", sKey, proj, saved))
+	totalMut := st.Created + st.Refined + st.Superseded
+	action := "skipped"
+	if totalMut > 0 {
+		action = "saved"
+	}
+	markErr := vault.MarkSessionIngested(sKey, rec.Source, proj, tPath, digest, totalMut)
+	appendHookLog(vault.Root(), fmt.Sprintf("hook_ok session=%s project=%s created=%d refined=%d superseded=%d dropped=%d", sKey, proj, st.Created, st.Refined, st.Superseded, st.QuotesDropped))
+	_ = telemetry.Append(vault.Root(), telemetry.Event{
+		Kind:          "hook",
+		Project:       proj,
+		SessionKey:    sKey,
+		Action:        action,
+		Created:       st.Created,
+		Refined:       st.Refined,
+		Superseded:    st.Superseded,
+		QuotesDropped: st.QuotesDropped,
+		DurationMS:    durMS,
+	})
 	return *workerFlag, markErr
 }
 
@@ -553,16 +786,208 @@ func runStatus(args []string) error {
 	return nil
 }
 
+type ruleDriftItem struct {
+	Project     string `json:"project"`
+	CardID      string `json:"card_id"`
+	Title       string `json:"title"`
+	CardUpdated string `json:"card_updated"`
+	AgentsMtime string `json:"agents_md_mtime"`
+}
+
+type fullReport struct {
+	VaultRoot     string             `json:"vault_root"`
+	EventsLogPath string             `json:"events_log_path"`
+	Telemetry     telemetry.Summary  `json:"telemetry"`
+	Health        *store.HealthReport `json:"health"`
+	AgentsDrift   []ruleDriftItem    `json:"agents_md_drift,omitempty"`
+}
+
+func detectAgentsMDDrift(cwdFlag string, rules []store.Card) []ruleDriftItem {
+	cwd := ingest.TranslateHostPath(cwdFlag)
+	if cwd == "" {
+		cwd, _ = os.Getwd()
+	}
+	slug, canonRoot, skip := ingest.ResolveProject(cwd)
+	if skip || slug == "" || slug == "personal" || canonRoot == "" {
+		return nil
+	}
+	return detectAgentsMDDriftAt(store.SanitizeProjectSlug(slug), canonRoot, rules)
+}
+
+func detectAgentsMDDriftAt(proj, canonRoot string, rules []store.Card) []ruleDriftItem {
+	st, err := os.Stat(filepath.Join(canonRoot, "AGENTS.md"))
+	if err != nil || st.IsDir() {
+		return nil
+	}
+	agentsMod := st.ModTime().UTC()
+	var drift []ruleDriftItem
+	for _, r := range rules {
+		if r.Project != proj {
+			continue
+		}
+		if cardTS, pErr := time.Parse(time.RFC3339, strings.TrimSpace(r.UpdatedAt)); pErr == nil && cardTS.Before(agentsMod) {
+			drift = append(drift, ruleDriftItem{
+				Project:     proj,
+				CardID:      r.ID,
+				Title:       r.Title,
+				CardUpdated: cardTS.Format("2006-01-02"),
+				AgentsMtime: agentsMod.Format("2006-01-02"),
+			})
+		}
+	}
+	return drift
+}
+
+func runReport(args []string) error {
+	return runReportTo(args, os.Stdout)
+}
+
+func runReportTo(args []string, out io.Writer) error {
+	fs := flag.NewFlagSet("report", flag.ContinueOnError)
+	vaultDir := fs.String("vault", "", "Vault directory")
+	cwdFlag := fs.String("cwd", "", "Optional project working directory for AGENTS.md freshness check")
+	days := fs.Int("days", 7, "Telemetry aggregation window in days")
+	staleDays := fs.Int("stale-days", 14, "Flag discussed cards older than this many days")
+	jsonOut := fs.Bool("json", false, "Output structured JSON instead of human-readable summary")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *days <= 0 {
+		*days = 7
+	}
+	if *staleDays <= 0 {
+		*staleDays = 14
+	}
+
+	vault, err := openDefaultVault(*vaultDir)
+	if err != nil {
+		return err
+	}
+	defer vault.Close()
+
+	now := time.Now().UTC()
+	since := now.Add(-time.Duration(*days) * 24 * time.Hour)
+	evs, err := telemetry.ReadWindow(vault.Root(), since)
+	if err != nil {
+		return err
+	}
+	sum := telemetry.Summarize(evs, *days)
+	hr, err := vault.HealthCheck(*staleDays, now)
+	if err != nil {
+		return err
+	}
+	drift := detectAgentsMDDrift(*cwdFlag, hr.ActiveRules)
+
+	rep := fullReport{
+		VaultRoot:     vault.Root(),
+		EventsLogPath: telemetry.LogPath(vault.Root()),
+		Telemetry:     sum,
+		Health:        hr,
+		AgentsDrift:   drift,
+	}
+	if *jsonOut {
+		b, _ := json.MarshalIndent(rep, "", "  ")
+		_, err = fmt.Fprintln(out, string(b))
+		return err
+	}
+
+	totalActive, totalSup := 0, 0
+	for _, p := range hr.Projects {
+		totalActive += p.Active
+		totalSup += p.Superseded
+	}
+	fmt.Fprintf(out, "=== QMemory 使用与健康体检报告（近 %d 天）===\n\n", *days)
+	fmt.Fprintf(out, "[知识库总览]\n")
+	fmt.Fprintf(out, "  Vault 路径：%s\n", rep.VaultRoot)
+	fmt.Fprintf(out, "  事件日志：%s\n", rep.EventsLogPath)
+	fmt.Fprintf(out, "  已处理会话：%d | 活跃卡片：%d | 历史归档：%d | 本次同步修复：%d\n\n",
+		hr.TotalSessions, totalActive, totalSup, hr.SyncedDrift)
+
+	fmt.Fprintf(out, "[MCP 使用与命中率]\n")
+	fmt.Fprintf(out, "  握手注入：%d 次 | 检索：%d 次（命中 %d / 命中率 %.1f%%）| 读取：%d 次 | 写入：%d 次 | 平均耗时：%.1f ms\n",
+		sum.MCP.Handshakes, sum.MCP.Searches, sum.MCP.Hits, sum.MCP.HitRate*100, sum.MCP.Reads, sum.MCP.Writes, sum.MCP.AvgMS)
+	if len(sum.TopReadCards) > 0 {
+		var parts []string
+		for _, c := range sum.TopReadCards {
+			parts = append(parts, fmt.Sprintf("%s(%d)", c.Value, c.Count))
+		}
+		fmt.Fprintf(out, "  高频被读卡片：%s\n", strings.Join(parts, ", "))
+	}
+	if len(sum.TopZeroHitQueries) > 0 {
+		var parts []string
+		for _, q := range sum.TopZeroHitQueries {
+			parts = append(parts, fmt.Sprintf("%q(%d)", q.Value, q.Count))
+		}
+		fmt.Fprintf(out, "  高频 0 命中查询：%s\n", strings.Join(parts, ", "))
+	}
+	fmt.Fprintln(out)
+
+	fmt.Fprintf(out, "[后台自动沉淀（Stop Hook）]\n")
+	fmt.Fprintf(out, "  新建：%d | 原地更新：%d | 替代旧卡：%d | 防抖合并：%d | 跳过：%d | 报错：%d | 丢弃幻觉引文：%d | 均耗：%.0f ms\n\n",
+		sum.Hook.Created, sum.Hook.Refined, sum.Hook.Superseded, sum.Hook.Debounced, sum.Hook.Skipped, sum.Hook.Errors, sum.Hook.QuotesDropped, sum.Hook.AvgMS)
+
+	if len(sum.ByProject) > 0 {
+		fmt.Fprintf(out, "[分项目活跃度]\n")
+		names := make([]string, 0, len(sum.ByProject))
+		for k := range sum.ByProject {
+			names = append(names, k)
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			ps := sum.ByProject[name]
+			fmt.Fprintf(out, "  - %s: MCP(握手=%d 检=%d[%.0f%%] 读=%d 写=%d) | Hook(新=%d 更=%d 替=%d 防抖=%d 错=%d)\n",
+				name, ps.MCP.Handshakes, ps.MCP.Searches, ps.MCP.HitRate*100, ps.MCP.Reads, ps.MCP.Writes,
+				ps.Hook.Created, ps.Hook.Refined, ps.Hook.Superseded, ps.Hook.Debounced, ps.Hook.Errors)
+		}
+		fmt.Fprintln(out)
+	}
+
+	fmt.Fprintf(out, "[健康体检与告警]\n")
+	if len(sum.RecentErrors) == 0 {
+		fmt.Fprintf(out, "  - 近期报错：无\n")
+	} else {
+		fmt.Fprintf(out, "  - 近期报错（%d 条）：\n", len(sum.RecentErrors))
+		for _, e := range sum.RecentErrors {
+			fmt.Fprintf(out, "      * %s [%s/%s] %s\n", e.TS.Format("01-02 15:04"), e.Kind, e.Project, e.Error)
+		}
+	}
+	if len(hr.DuplicateTitles) == 0 {
+		fmt.Fprintf(out, "  - 重复标题卡：无\n")
+	} else {
+		fmt.Fprintf(out, "  - 重复标题卡：%s\n", strings.Join(hr.DuplicateTitles, "; "))
+	}
+	if len(hr.StaleDiscussed) == 0 {
+		fmt.Fprintf(out, "  - 超 %d 天未确认草稿（discussed）：无\n", *staleDays)
+	} else {
+		fmt.Fprintf(out, "  - 超 %d 天未确认草稿（%d 张）：\n", *staleDays, len(hr.StaleDiscussed))
+		limit := len(hr.StaleDiscussed)
+		if limit > 10 {
+			limit = 10
+		}
+		for _, c := range hr.StaleDiscussed[:limit] {
+			fmt.Fprintf(out, "      * [%s] (%s) %s (更新于 %s)\n", c.ID, c.Project, c.Title, c.UpdatedAt[:min(10, len(c.UpdatedAt))])
+		}
+	}
+	if len(drift) > 0 {
+		fmt.Fprintf(out, "  - 规则卡早于当前目录 AGENTS.md（建议核对是否过期，%d 张）：\n", len(drift))
+		for _, d := range drift {
+			fmt.Fprintf(out, "      * [%s] %s (卡=%s < AGENTS.md=%s)\n", d.CardID, d.Title, d.CardUpdated, d.AgentsMtime)
+		}
+	}
+	return nil
+}
+
 func printUsage() {
 	fmt.Fprintln(os.Stderr, `qmemory v0.2 - Local-first Markdown + SQLite FTS5 Knowledge Base
 
 Commands:
   qmemory backfill [--project <slug>] [--limit <n>] [--file <jsonl>] [--dry-run]
   qmemory mcp      [--cwd <dir>] [--vault <dir>]
-  qmemory hook     [--async] [--file <jsonl>] [--cwd <dir>] [--vault <dir>]
+  qmemory hook     [--async] [--debounce 90s] [--file <jsonl>] [--cwd <dir>] [--vault <dir>]
   qmemory index    [--cwd <dir>] [--vault <dir>]
   qmemory sync     [--rebuild] [--vault <dir>]
   qmemory search   [--cwd <dir>] [--limit <n>] [--archived] <query>
   qmemory read     [--cwd <dir>] [--history] <card-id>
-  qmemory status   [--vault <dir>]`)
+  qmemory status   [--vault <dir>]
+  qmemory report   [--days 7] [--stale-days 14] [--cwd <dir>] [--json] [--vault <dir>]`)
 }
