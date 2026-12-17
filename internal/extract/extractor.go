@@ -301,7 +301,7 @@ const systemPrompt = `你是一个极度克制的软件工程长期知识提炼�
   * 若是全新议题：mode="create"，起一个清晰的英文短路径如 "payment/stored-card-rule"
   * 若是对已有 topic_key 同一方向补充新细节/新验证：复用该 topic_key，设 mode="refine"
   * 若推翻、废止或修改了已有 topic_key 的核心结论/阈值/技术选型：复用该 topic_key，设 mode="supersede"（系统会自动把旧卡原件归档保留）
-- scope 默认填 "project"；仅当用户表达了跨所有项目通用的个人习惯/全局规范（或当前会话本来就在 personal 空间）时填 "personal"。
+- scope 默认填 "project"；仅当用户表达了跨所有项目通用的个人习惯/全局工作流规范时填 "personal"。若当前项目标识为 "personal"，严禁把单一代码仓内部的局部实现或单次 bug 修复细节写入 personal，只沉淀跨项目长期通用的偏好与规则。
 - 只输出一个合法 JSON 对象，禁止输出 Markdown 代码块包裹或任何额外解释文字。`
 
 func buildExtractionPrompt(project, corpus string, existing []store.Card) string {

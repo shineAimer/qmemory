@@ -16,6 +16,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	_ "github.com/mattn/go-sqlite3"
 )
@@ -604,11 +606,18 @@ ORDER BY updated_at DESC, id ASC`, project)
 	return out, rows.Err()
 }
 
-// UpsertCard writes or evolves a Markdown card by `(project, topic_key)`:
-//   - If supersede == true and an active card shares `(project, topic_key)`, the old card's Markdown body
-//     is preserved untouched in `archive/` (frontmatter updated to status: superseded), and a new card is created.
-//   - If supersede == false and an active card shares `(project, topic_key)`, the active card is updated in place,
-//     merging sources/tags and preserving maturity monotonic rank.
+func normalizeTitleForMatch(title string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsSpace(r) || unicode.IsPunct(r) {
+			return -1
+		}
+		return unicode.ToLower(r)
+	}, strings.TrimSpace(title))
+}
+
+// UpsertCard first matches an active card by project and topic key, then by
+// normalized title with the same card type within that project. It refines a
+// match in place or archives it and creates a successor, depending on supersede.
 func (v *Vault) UpsertCard(in Card, supersede bool, now time.Time) (*Card, error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
@@ -643,14 +652,32 @@ func (v *Vault) UpsertCard(in Card, supersede bool, now time.Time) (*Card, error
 		return nil, err
 	}
 
-	// Check existing active card with same topic_key
-	var existID, existRel string
+	var existID, existRel, oldAbs string
 	err := v.db.QueryRow(`SELECT id, rel_path FROM cards WHERE project = ? AND topic_key = ? AND status = 'active' LIMIT 1`,
 		in.Project, in.TopicKey).Scan(&existID, &existRel)
-	hasExisting := err == nil
+	switch {
+	case err == nil:
+		oldAbs = filepath.Join(v.root, filepath.FromSlash(existRel))
+	case !errors.Is(err, sql.ErrNoRows):
+		return nil, err
+	default:
+		title := normalizeTitleForMatch(in.Title)
+		if utf8.RuneCountInString(title) >= 4 {
+			cards, err := v.activeCardsLocked(in.Project)
+			if err != nil {
+				return nil, err
+			}
+			for _, card := range cards {
+				if card.Type == in.Type && normalizeTitleForMatch(card.Title) == title {
+					existID, oldAbs, in.TopicKey = card.ID, card.FilePath, card.TopicKey
+					break
+				}
+			}
+		}
+	}
+	hasExisting := oldAbs != ""
 
 	if hasExisting && !supersede {
-		oldAbs := filepath.Join(v.root, filepath.FromSlash(existRel))
 		if oldRaw, readErr := os.ReadFile(oldAbs); readErr == nil {
 			oldCard := ParseCardMarkdown(string(oldRaw), existID, in.Project)
 			in.ID = oldCard.ID
@@ -696,7 +723,6 @@ func (v *Vault) UpsertCard(in Card, supersede bool, now time.Time) (*Card, error
 	}
 
 	if hasExisting && supersede {
-		oldAbs := filepath.Join(v.root, filepath.FromSlash(existRel))
 		if oldRaw, readErr := os.ReadFile(oldAbs); readErr == nil {
 			oldCard := ParseCardMarkdown(string(oldRaw), existID, in.Project)
 			oldCard.Status = StatusSuperseded

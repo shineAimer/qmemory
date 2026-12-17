@@ -340,3 +340,76 @@ func TestReviewerRegressionSuite(t *testing.T) {
 		t.Fatalf("multi-instance race error: %v", e)
 	}
 }
+
+func TestUpsertCardMatchesNormalizedTitleWithinProject(t *testing.T) {
+	v, err := OpenVault(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+
+	now := time.Date(2026, 12, 16, 3, 0, 0, 0, time.UTC)
+	upsert := func(project, topic, title string, supersede bool) *Card {
+		t.Helper()
+		card, err := v.UpsertCard(Card{
+			Project: project, TopicKey: topic, Title: title, Conclusion: "Test conclusion",
+		}, supersede, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		now = now.Add(time.Minute)
+		return card
+	}
+
+	old := upsert("first", "original", "API：版本（升级）！", false)
+	other := upsert("second", "incoming", "api 版本升级", false)
+	if other.TopicKey != "incoming" || other.ID == old.ID {
+		t.Fatalf("merged across projects: %+v", other)
+	}
+	refined := upsert("first", "incoming", "api - 版本 升级", false)
+	if refined.ID != old.ID || refined.TopicKey != old.TopicKey || refined.FilePath != old.FilePath {
+		t.Fatalf("refine did not reuse card: %+v", refined)
+	}
+
+	exact := upsert("first", "exact", "Unrelated title", false)
+	updated := upsert("first", exact.TopicKey, "API：版本升级", false)
+	if updated.ID != exact.ID || updated.TopicKey != "exact" {
+		t.Fatalf("exact topic key lost priority: %+v", updated)
+	}
+	upsert("first", "exact", "Unrelated title", false)
+
+	successor := upsert("first", "replacement", "API版本升级!", true)
+	if successor.ID == old.ID || successor.TopicKey != old.TopicKey || successor.Supersedes != old.ID {
+		t.Fatalf("invalid successor: %+v", successor)
+	}
+	var status, archivedBy string
+	if err := v.db.QueryRow("SELECT status, superseded_by FROM cards WHERE id = ?", old.ID).Scan(&status, &archivedBy); err != nil {
+		t.Fatal(err)
+	}
+	if status != string(StatusSuperseded) || archivedBy != successor.ID {
+		t.Fatalf("old card status=%q superseded_by=%q", status, archivedBy)
+	}
+
+	short := upsert("first", "short", "短、标题", false)
+	distinct := upsert("first", "distinct", "短 标题", false)
+	if distinct.ID == short.ID || distinct.TopicKey != "distinct" {
+		t.Fatalf("merged on a three-rune title: %+v", distinct)
+	}
+
+	// Same normalized title with DIFFERENT card type (rule vs bugfix) must NOT overwrite/downgrade redline type
+	ruleCard, err := v.UpsertCard(Card{
+		Project: "first", TopicKey: "rule/redline", Type: TypeRule, Title: "红线保护规则", Conclusion: "禁止覆盖红线",
+	}, false, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bugCard, err := v.UpsertCard(Card{
+		Project: "first", TopicKey: "bug/redline-note", Type: TypeBugfix, Title: "红线保护规则", Conclusion: "排障记录",
+	}, false, now.Add(time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bugCard.ID == ruleCard.ID || bugCard.Type != TypeBugfix {
+		t.Fatalf("cross-type title match overwrote rule card: rule=%+v bug=%+v", ruleCard, bugCard)
+	}
+}

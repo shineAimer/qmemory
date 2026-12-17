@@ -65,24 +65,33 @@ func TestMCPProjectJailAndFraming(t *testing.T) {
 		t.Fatalf("expected authorized search hit in output, got %s", outStr)
 	}
 
-	// Verify tools/list has exactly 3 tools
+	// Verify tools/list has exactly 3 tools with proper MCP read-only/local annotations
 	listResp := srv.HandleJSON([]byte(`{"jsonrpc":"2.0","id":5,"method":"tools/list"}`))
 	var parsed struct {
 		Result struct {
-			Tools []map[string]any `json:"tools"`
+			Tools []struct {
+				Name        string          `json:"name"`
+				Annotations map[string]bool `json:"annotations"`
+			} `json:"tools"`
 		} `json:"result"`
 	}
 	if err := json.Unmarshal(listResp, &parsed); err != nil || len(parsed.Result.Tools) != 3 {
 		t.Fatalf("expected exactly 3 MCP tools, got %s", string(listResp))
 	}
+	for _, tl := range parsed.Result.Tools {
+		wantRO := tl.Name != "memory_record"
+		if tl.Annotations["readOnlyHint"] != wantRO || tl.Annotations["idempotentHint"] != wantRO || tl.Annotations["destructiveHint"] != false || tl.Annotations["openWorldHint"] != false {
+			t.Fatalf("unexpected annotations for %s: %+v", tl.Name, tl.Annotations)
+		}
+	}
 
-	// Verify subsequent initialize handshake automatically embeds the project's L1 INDEX.md landmark
+	// Verify subsequent initialize handshake automatically embeds the project's L1 INDEX.md landmark and AGENTS.md precedence rule
 	initAfter := srv.HandleJSON([]byte(`{"jsonrpc":"2.0","id":6,"method":"initialize","params":{"protocolVersion":"2024-11-05","rootUri":"file:///workspace/locker-service"}}`))
 	if srv.LockedProject() != "acme-app" {
 		t.Fatalf("initialize must never override non-personal startup lock, got %s", srv.LockedProject())
 	}
-	if !strings.Contains(string(initAfter), "锁定CWD范围") || strings.Contains(string(initAfter), "115200") {
-		t.Fatalf("expected project L1 INDEX.md landmark in initialize instructions without cross-project leak: %s", string(initAfter))
+	if !strings.Contains(string(initAfter), "锁定CWD范围") || !strings.Contains(string(initAfter), "AGENTS.md") || strings.Contains(string(initAfter), "115200") {
+		t.Fatalf("expected project L1 INDEX.md landmark + AGENTS.md precedence in initialize instructions without cross-project leak: %s", string(initAfter))
 	}
 }
 

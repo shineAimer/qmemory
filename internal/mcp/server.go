@@ -115,7 +115,7 @@ func (s *Server) AllowedScope() []string { return append([]string(nil), s.allowe
 func (s *Server) buildInitializeInstructions() string {
 	var b strings.Builder
 	b.WriteString(fmt.Sprintf(
-		"QMemory 本地知识库（当前硬锁定范围：%s）。涉及历史业务规则、架构决定、跨模型交接或曾踩坑模块时，先对照下方路标，按 ID 调 memory_read 读 Markdown 原件，或用 memory_search 检索关键词；用户明确拍板新决定/纠正时调 memory_record。",
+		"QMemory 本地知识库（当前硬锁定范围：%s）。涉及历史业务规则、架构决定、跨模型交接或曾踩坑模块时，先对照下方路标，按 ID 调 memory_read 读 Markdown 原件，或用 memory_search 检索关键词；用户明确拍板新决定/纠正时调 memory_record。优先级铁律：用户当前最新指令、仓库现行 AGENTS.md 与最新源码实现高于历史知识卡；若旧知识卡与现行规范或最新代码冲突，以现行规范为准，并可用 memory_record(supersede=true) 归档过期旧卡。",
 		strings.Join(s.allowedScope, " + "),
 	))
 	if idx := s.vault.ReadProjectIndexFast(s.lockedProject); idx != "" {
@@ -307,10 +307,23 @@ func (s *Server) dispatch(method string, params json.RawMessage) (any, *rpcError
 }
 
 func (s *Server) toolDefinitions() []map[string]any {
+	readOnlyAnnotations := map[string]any{
+		"readOnlyHint":    true,
+		"destructiveHint": false,
+		"idempotentHint":  true,
+		"openWorldHint":   false,
+	}
+	writeAnnotations := map[string]any{
+		"readOnlyHint":    false,
+		"destructiveHint": false,
+		"idempotentHint":  false,
+		"openWorldHint":   false,
+	}
 	return []map[string]any{
 		{
 			"name":        "memory_search",
 			"description": fmt.Sprintf("在当前授权项目范围（%s）内通过全文索引检索历史决策、排障经验、用户纠正与规则摘要，并附带近期会话简报。留空 query 可列出最新活跃卡片。", strings.Join(s.allowedScope, "+")),
+			"annotations": readOnlyAnnotations,
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -332,6 +345,7 @@ func (s *Server) toolDefinitions() []map[string]any {
 		{
 			"name":        "memory_read",
 			"description": "按卡片 ID 读取当前授权范围内的完整 Markdown 知识原件；设 include_history=true 可一并读取被替代的历史旧版卡片演进链。",
+			"annotations": readOnlyAnnotations,
 			"inputSchema": map[string]any{
 				"type":     "object",
 				"required": []string{"id"},
@@ -350,6 +364,7 @@ func (s *Server) toolDefinitions() []map[string]any {
 		{
 			"name":        "memory_record",
 			"description": "当用户明确拍板重要决定、纠正错误认知或要求记住某条长期规则/排障根因时，经本地脱敏后直接写入或更新 Markdown 知识卡。",
+			"annotations": writeAnnotations,
 			"inputSchema": map[string]any{
 				"type":     "object",
 				"required": []string{"type", "topic_key", "title", "conclusion"},
