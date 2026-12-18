@@ -108,3 +108,15 @@ func ResolveProject(cwd string) (slug string, canonicalRoot string, skip bool) {
 	}
 	return strings.ToLower(path.Base(root)), root, false
 }
+
+// IsScratchPath reports whether cwd points to a temporary T3 scratch workspace
+// (e.g. ~/.t3/scratch/...), which should remain readable in MCP personal scope
+// while skipping background Stop-hook auto-extraction.
+func IsScratchPath(cwd string) bool {
+	root := TranslateHostPath(cwd)
+	if root == "" {
+		return false
+	}
+	lower := strings.ToLower(root)
+	return strings.Contains(lower+"/", "/.t3/scratch/")
+}

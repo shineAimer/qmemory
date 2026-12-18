@@ -270,3 +270,33 @@ func TestRunReportJSONAndAgentsDrift(t *testing.T) {
 		t.Fatalf("unexpected report text output:\n%s", textBuf.String())
 	}
 }
+
+func TestRunHookSkipsScratchSessions(t *testing.T) {
+	base := t.TempDir()
+	vaultDir := filepath.Join(base, "vault")
+	transcriptPath := filepath.Join(base, "rollout-scratch.jsonl")
+	lines := strings.Join([]string{
+		`{"type":"session_meta","payload":{"id":"sess-scratch","cwd":"/home/ubuntu/.t3/scratch/2026-12-17-chat","timestamp":"2026-12-17T10:00:00Z"}}`,
+		`{"type":"event_msg","payload":{"type":"user_message","message":"随便聊聊最近有什么好玩的工具"}}`,
+		`{"type":"event_msg","payload":{"type":"agent_message","message":"可以看看几个开源项目"}}`,
+	}, "\n")
+	if err := os.WriteFile(transcriptPath, []byte(lines), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Point LLM endpoint to an unreachable address; if scratch isn't skipped before extraction, this would error or log.
+	t.Setenv("QMEMORY_LLM_BASE_URL", "http://127.0.0.1:1")
+	t.Setenv("QMEMORY_LLM_API_KEY", "test")
+
+	// 1. Skipped via transcript CWD even without --cwd flag
+	if isWorker, err := runHook(context.Background(), []string{"--worker", "--debounce", "0s", "--vault", vaultDir, "--file", transcriptPath}); !isWorker || err != nil {
+		t.Fatalf("expected scratch session to skip cleanly, got isWorker=%t err=%v", isWorker, err)
+	}
+	// 2. Skipped early via --cwd hint before spawning async worker
+	if isWorker, err := runHook(context.Background(), []string{"--async", "--vault", vaultDir, "--file", transcriptPath, "--cwd", `\\wsl.localhost\Ubuntu-24.04\home\ubuntu\.t3\scratch\chat`}); isWorker || err != nil {
+		t.Fatalf("expected async scratch hint to skip cleanly, got isWorker=%t err=%v", isWorker, err)
+	}
+	if _, err := os.Stat(vaultDir); !os.IsNotExist(err) {
+		t.Fatalf("expected scratch hook skip to never create or touch vault, stat err=%v", err)
+	}
+}

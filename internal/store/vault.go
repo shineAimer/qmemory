@@ -668,6 +668,10 @@ func (v *Vault) UpsertCard(in Card, supersede bool, now time.Time) (*Card, error
 				return nil, err
 			}
 			for _, card := range cards {
+				normCardKey := NormalizeTopicKey(card.TopicKey)
+				if normCardKey == "profile" || strings.HasPrefix(normCardKey, "profile/") {
+					continue
+				}
 				if card.Type == in.Type && normalizeTitleForMatch(card.Title) == title {
 					existID, oldAbs, in.TopicKey = card.ID, card.FilePath, card.TopicKey
 					break

@@ -283,57 +283,44 @@ func normalizeForQuote(s string) (norm string, letterOrHan int, hanCount int, to
 	return b.String(), letterOrHan, hanCount, total
 }
 
-const systemPrompt = `你是一个极度克制的软件工程与个人协作偏好长期知识提炼器。
-你的任务是从一段已脱敏的会话中，只判断是否存在以下【四类长期高价值知识】：
-1. decision（重要架构/产品/业务决定及原因，尤其是被否决的方案；以及用户明确拍板的个人阶段主线/重要截止节点）
+const systemPrompt = `你是一个极度克制的软件工程长期知识提炼器。
+你的任务是从一段已脱敏的开发会话中，只判断是否存在以下【四类长期高价值知识】：
+1. decision（重要架构/产品/业务决定及原因，尤其是被否决的方案）
 2. bugfix（真实踩坑的故障根因与已确认解法）
-3. correction（用户对 AI 错误认知、业务术语、个人工作/沟通习惯、精力节律、设备/工具偏好的明确纠正）
-4. rule（后续必须继续遵守的硬性业务/工程约束，或跨项目通用的个人协作与反迎合规范）
+3. correction（用户对 AI 错误认知、业务术语或工作偏好的明确纠正）
+4. rule（后续开发必须继续遵守的硬性业务或工程约束）
 
 严格纪律（违反即失败）：
-- 宁缺毋滥（Skip First）：常规改样式、普通读代码查状态、跑构建、一次性小操作、无定论闲聊、未经明说的性格猜测，一律返回 {"action":"skip","brief":"...","items":[]}！绝不硬凑卡片！
+- 宁缺毋滥（Skip First）：常规改样式、普通读代码查状态、跑构建、一次性小操作、无定论闲聊，一律返回 {"action":"skip","brief":"...","items":[]}！绝不硬凑卡片！
 - 状态诚实（maturity 只能取四个值之一）：
   * discussed：仅在讨论方案/设想，尚未最终拍板实施
-  * confirmed：用户明确拍板确认采用该决定/规则/个人偏好，但尚未改代码或验证
+  * confirmed：用户明确拍板确认采用该决定/规则，但尚未改代码
   * implemented：代码或文档已落地修改，但未见完整实测通过证据
   * verified：原文有明确的测试通过或线上实测验证结果（原文只说编译通过绝不能标 verified！）
 - 原文引文强校验（quote）：每条知识必须从输入会话中【逐字原样复制】一句关键原话（6~60字，不得改写或总结），程序会校验该子串确实存在于输入中，不存在将被直接丢弃。
-- topic_key 演进规则：对照下方给出的【当前项目已有活跃知识卡】和【已有全局个人画像/习惯卡】：
-  * 若是全新议题：mode="create"，起一个清晰的英文短路径如 "payment/stored-card-rule"（个人画像类用 "profile/..." 前缀）
+- topic_key 演进规则：对照下方给出的【当前项目已有活跃知识卡】：
+  * 若是全新议题：mode="create"，起一个清晰的英文短路径如 "payment/stored-card-rule"
   * 若是对已有 topic_key 同一方向补充新细节/新验证：复用该 topic_key，设 mode="refine"
-  * 若推翻、废止、修改了已有 topic_key 的核心结论/阈值/技术选型，或个人阶段目标/偏好发生明确切换：复用该 topic_key，设 mode="supersede"（系统会自动把旧卡原件归档保留）
-- scope 规则：
-  * 默认填 "project"；
-  * 仅当用户**明确表达或更新**了跨所有项目通用的个人工作/沟通习惯、精力节律、设备/工具偏好、全局协作约束，或明确带时间节点/阶段切换的个人学习与成长主线时，填 "personal"，并优先对照【已有全局个人画像/习惯卡】复用 profile/* 等既有 topic_key 做 refine 或 supersede；
-  * 严禁把单一代码仓内部的局部实现、单次 bug 修复细节写入 personal；严禁基于闲聊或一次性情绪脑补用户隐性性格标签。
+  * 若推翻、废止或修改了已有 topic_key 的核心结论/阈值/技术选型：复用该 topic_key，设 mode="supersede"（系统会自动把旧卡原件归档保留）
+  * 严禁自动创建、修改或替代任何 profile/* 个人画像卡（profile/* 仅允许用户显式调用 memory_record 手动维护）
+- scope 默认填 "project"；仅当用户表达了跨所有项目通用的工程协作规范时填 "personal"。若当前项目标识为 "personal"，严禁把单一代码仓内部的局部实现或单次 bug 修复细节写入 personal，只沉淀跨项目长期通用的工程规则。
 - 只输出一个合法 JSON 对象，禁止输出 Markdown 代码块包裹或任何额外解释文字。`
 
 func buildExtractionPrompt(project, corpus string, existing []store.Card) string {
 	var b strings.Builder
 	b.WriteString(fmt.Sprintf("当前项目标识：%s\n\n", project))
 
-	isPersonalProj := strings.EqualFold(strings.TrimSpace(project), "personal")
-	var projectCards, personalCards []store.Card
+	var visible []store.Card
 	for _, c := range existing {
-		if !isPersonalProj && strings.EqualFold(strings.TrimSpace(c.Project), "personal") {
-			personalCards = append(personalCards, c)
-		} else {
-			projectCards = append(projectCards, c)
+		normKey := store.NormalizeTopicKey(c.TopicKey)
+		if normKey == "profile" || strings.HasPrefix(normKey, "profile/") {
+			continue
 		}
-	}
-	if isPersonalProj {
-		projectCards = prioritizeProfileCards(projectCards)
-	} else {
-		personalCards = prioritizeProfileCards(personalCards)
+		visible = append(visible, c)
 	}
 
 	b.WriteString("【当前项目已有活跃知识卡】（用于复用 topic_key 判断 refine 或 supersede）：\n")
-	writePromptCardList(&b, projectCards, 30)
-
-	if !isPersonalProj && len(personalCards) > 0 {
-		b.WriteString("【已有全局个人画像/习惯卡】（仅在用户明确更新跨项目个人偏好/精力/阶段主线时复用 topic_key 做 refine 或 supersede）：\n")
-		writePromptCardList(&b, personalCards, 15)
-	}
+	writePromptCardList(&b, visible, 30)
 
 	b.WriteString("【待提炼会话内容】：\n")
 	b.WriteString(corpus)
@@ -342,24 +329,6 @@ func buildExtractionPrompt(project, corpus string, existing []store.Card) string
 请严格按以下 JSON 结构返回（不要用 markdown 代码块）：
 {"action":"skip 或 save","brief":"35字内一句话概括本次会话做了什么","items":[{"mode":"create|refine|supersede","scope":"project|personal","type":"decision|bugfix|correction|rule","maturity":"discussed|confirmed|implemented|verified","topic_key":"module/topic-slug","title":"25字内中文标题","conclusion":"核心结论或规则","reason":"原因或故障根因","excluded":"已排除方案或踩坑点（无则空字符串）","quote":"从上面会话逐字复制的一句关键原话（至少6个汉字或字母）","tags":["标签1","标签2"]}]}`)
 	return b.String()
-}
-
-func prioritizeProfileCards(cards []store.Card) []store.Card {
-	if len(cards) <= 1 {
-		return cards
-	}
-	out := make([]store.Card, 0, len(cards))
-	for _, c := range cards {
-		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(c.TopicKey)), "profile/") {
-			out = append(out, c)
-		}
-	}
-	for _, c := range cards {
-		if !strings.HasPrefix(strings.ToLower(strings.TrimSpace(c.TopicKey)), "profile/") {
-			out = append(out, c)
-		}
-	}
-	return out
 }
 
 func writePromptCardList(b *strings.Builder, cards []store.Card, limit int) {

@@ -195,3 +195,22 @@ func TestParseTranscript(t *testing.T) {
 		t.Fatalf("unexpected transcript_full parse: %+v err=%v", fullRec, err)
 	}
 }
+
+func TestIsScratchPath(t *testing.T) {
+	for _, tt := range []struct {
+		raw  string
+		want bool
+	}{
+		{"/home/ubuntu/.t3/scratch/2026-12-17-x-orca-abc", true},
+		{"/home/ubuntu/.t3/scratch", true},
+		{`\\wsl.localhost\Ubuntu-24.04\home\ubuntu\.t3\scratch\session-1`, true},
+		{`C:\Users\demo\.t3\scratch\session-2`, true},
+		{"/home/ubuntu/projects/Code/qiking/qmemory", false},
+		{"/home/ubuntu/.t3/worktrees/qmemory/wt-1", false},
+		{"", false},
+	} {
+		if got := IsScratchPath(tt.raw); got != tt.want {
+			t.Errorf("IsScratchPath(%q) = %t, want %t", tt.raw, got, tt.want)
+		}
+	}
+}

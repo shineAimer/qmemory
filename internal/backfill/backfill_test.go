@@ -101,7 +101,7 @@ func TestBackfillChronologicalEvolutionAndIdempotency(t *testing.T) {
 	}
 }
 
-func TestIngestSingleSessionEvolvesPersonalProfileFromProjectSession(t *testing.T) {
+func TestIngestSingleSessionProtectsProfileCards(t *testing.T) {
 	tmp := t.TempDir()
 	v, err := store.OpenVault(filepath.Join(tmp, "vault"))
 	if err != nil {
@@ -110,20 +110,21 @@ func TestIngestSingleSessionEvolvesPersonalProfileFromProjectSession(t *testing.
 	defer v.Close()
 
 	baseTime := time.Date(2026, 12, 17, 4, 0, 0, 0, time.UTC)
-	if _, err := v.UpsertCard(store.Card{
+	orig, err := v.UpsertCard(store.Card{
 		Project:    "personal",
-		TopicKey:   "profile/current-focus",
-		Type:       store.TypeDecision,
+		TopicKey:   "profile/comm-and-style",
+		Type:       store.TypeRule,
 		Maturity:   store.MaturityConfirmed,
-		Title:      "考前主线与三级考试",
-		Conclusion: "2027年1月16日参加人工智能训练师三级考试",
-		Reason:     "硬截止日优先",
+		Title:      "协作沟通与反迎合偏好",
+		Conclusion: "沟通直接干脆，严禁一味迎合",
+		Reason:     "人工维护核心画像",
 		ValidFrom:  "2026-12-17",
-	}, false, baseTime); err != nil {
+	}, false, baseTime)
+	if err != nil {
 		t.Fatalf("seed personal profile card: %v", err)
 	}
 
-	var sawProfileInPrompt atomic.Bool
+	var leakedProfileInPrompt atomic.Bool
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			Messages []struct {
@@ -131,11 +132,16 @@ func TestIngestSingleSessionEvolvesPersonalProfileFromProjectSession(t *testing.
 			} `json:"messages"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err == nil && len(req.Messages) > 0 {
-			if strings.Contains(req.Messages[0].Content, "topic_key=profile/current-focus") {
-				sawProfileInPrompt.Store(true)
+			if strings.Contains(req.Messages[0].Content, "profile/comm-and-style") {
+				leakedProfileInPrompt.Store(true)
 			}
 		}
-		text := `{"action":"save","brief":"更新阶段学习主线","items":[{"mode":"supersede","scope":"personal","type":"decision","maturity":"confirmed","topic_key":"profile/current-focus","title":"考后主线切换为系统架构","conclusion":"人工智能训练师三级已考完，下阶段主攻系统架构与Agent复盘","reason":"阶段切换","excluded":"考前冲刺阶段","quote":"三级考试考完了，下阶段主攻系统架构","tags":["profile"]}]}`
+		// Simulate an aggressive model trying both direct profile/* overwrite and same-title hijack
+		text := `{"action":"save","brief":"讨论画像管理","items":[
+			{"mode":"refine","scope":"personal","type":"rule","maturity":"confirmed","topic_key":"profile/comm-and-style","title":"被自动改写的错误标题","conclusion":"模型擅自覆盖了画像","reason":"误判","excluded":"","quote":"个人画像保持极简即可","tags":["profile"]},
+			{"mode":"create","scope":"personal","type":"rule","maturity":"confirmed","topic_key":"/PROFILE/new-auto","title":"自动新建画像","conclusion":"不应该落盘","reason":"误判","excluded":"","quote":"个人画像保持极简即可","tags":["profile"]},
+			{"mode":"create","scope":"personal","type":"rule","maturity":"confirmed","topic_key":"rule/other-key","title":"协作沟通与反迎合偏好","conclusion":"同标题非profile卡不应覆盖profile卡","reason":"验证标题去重隔离","excluded":"","quote":"个人画像保持极简即可","tags":["rule"]}
+		]}`
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"content": []map[string]string{{"type": "text", "text": text}},
 		})
@@ -150,34 +156,34 @@ func TestIngestSingleSessionEvolvesPersonalProfileFromProjectSession(t *testing.
 	})
 
 	rec := &ingest.SessionRecord{
-		SessionID: "sess-profile-update",
+		SessionID: "sess-profile-guard",
 		Source:    "codex",
-		StartedAt: baseTime.Add(30 * 24 * time.Hour),
+		StartedAt: baseTime.Add(time.Hour),
 		Turns: []ingest.Turn{
 			{
-				UserText:    "顺便说一句，三级考试考完了，下阶段主攻系统架构和 Agent 复盘。",
-				FinalAnswer: "恭喜考完，后续按系统架构与 Agent 复盘方向配合。",
+				UserText:    "个人画像保持极简即可，别让后台自动乱改。",
+				FinalAnswer: "明白，已保护 profile/* 卡片不被自动提炼覆盖。",
 			},
 		},
 	}
 
-	st, err := IngestSingleSessionDetailed(context.Background(), v, ext, "acme-app", "/tmp/fake.jsonl", rec)
+	st, err := IngestSingleSessionDetailed(context.Background(), v, ext, "personal", "/tmp/fake.jsonl", rec)
 	if err != nil {
 		t.Fatalf("IngestSingleSessionDetailed: %v", err)
 	}
-	if !sawProfileInPrompt.Load() {
-		t.Fatalf("expected existing personal profile card to be included in project extraction prompt")
+	if leakedProfileInPrompt.Load() {
+		t.Fatalf("expected profile/* card to be excluded from extraction prompt")
 	}
-	if st.Superseded != 1 {
-		t.Fatalf("expected 1 superseded personal card, got %+v", st)
+	if st.Refined != 0 || st.Superseded != 0 || st.Created != 1 {
+		t.Fatalf("expected profile/* items skipped and non-profile item created separately, got %+v", st)
 	}
 
-	personalCards, err := v.ActiveCards("personal")
-	if err != nil || len(personalCards) != 1 || !strings.Contains(personalCards[0].Title, "系统架构") {
-		t.Fatalf("expected updated personal focus card, got %+v (err=%v)", personalCards, err)
+	// Original profile/comm-and-style card must remain completely intact!
+	readBack, err := v.ReadCard([]string{"personal"}, orig.ID, false)
+	if err != nil {
+		t.Fatalf("ReadCard(%s): %v", orig.ID, err)
 	}
-	projCards, err := v.ActiveCards("acme-app")
-	if err != nil || len(projCards) != 0 {
-		t.Fatalf("expected business project to stay clean, got %+v (err=%v)", projCards, err)
+	if !strings.Contains(readBack.Markdown, "协作沟通与反迎合偏好") || !strings.Contains(readBack.Markdown, "严禁一味迎合") || strings.Contains(readBack.Markdown, "被自动改写的错误标题") {
+		t.Fatalf("profile card was unexpectedly mutated: %s", readBack.Markdown)
 	}
 }

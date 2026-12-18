@@ -301,13 +301,6 @@ func IngestSingleSessionDetailed(ctx context.Context, vault *store.Vault, ext *e
 	if err != nil {
 		return stats, err
 	}
-	if !strings.EqualFold(strings.TrimSpace(project), "personal") {
-		personalCards, pErr := vault.ActiveCards("personal")
-		if pErr != nil {
-			return stats, pErr
-		}
-		existing = append(existing, personalCards...)
-	}
 
 	res, err := ext.Extract(ctx, project, rec, existing)
 	if err != nil {
@@ -335,6 +328,9 @@ func IngestSingleSessionDetailed(ctx context.Context, vault *store.Vault, ext *e
 
 	sourceTag := fmt.Sprintf("%s:%s", rec.Source, shortenID(rec.SessionID))
 	for _, it := range res.Items {
+		if isProtectedProfileKey(it.TopicKey) {
+			continue
+		}
 		targetProj := project
 		if strings.EqualFold(it.Scope, "personal") {
 			targetProj = "personal"
@@ -385,6 +381,13 @@ func shortenID(id string) string {
 		return id[:12]
 	}
 	return id
+}
+
+// isProtectedProfileKey prevents automated Hook/backfill distillation from
+// creating, refining, or superseding manually curated profile/* cards.
+func isProtectedProfileKey(raw string) bool {
+	norm := store.NormalizeTopicKey(raw)
+	return norm == "profile" || strings.HasPrefix(norm, "profile/")
 }
 
 // fastSkipByFirstLineCWD inspects only the first 4 KiB of Codex rollout files

@@ -525,6 +525,9 @@ func runHook(ctx context.Context, args []string) (isWorker bool, err error) {
 	if tPath == "" {
 		return *workerFlag, nil
 	}
+	if cwdHint != "" && ingest.IsScratchPath(cwdHint) {
+		return *workerFlag, nil
+	}
 
 	if *asyncFlag && !*workerFlag {
 		exe, exeErr := os.Executable()
@@ -559,6 +562,9 @@ func runHook(ctx context.Context, args []string) (isWorker bool, err error) {
 	}
 	if rec.CWD == "" && cwdHint != "" {
 		rec.CWD = cwdHint
+	}
+	if ingest.IsScratchPath(rec.CWD) {
+		return *workerFlag, nil
 	}
 	proj := "personal"
 	if rec.CWD != "" {
@@ -615,6 +621,9 @@ func runHook(ctx context.Context, args []string) (isWorker bool, err error) {
 	defer unlockSession()
 	rec = latestRec
 	digest = latestDigest
+	if ingest.IsScratchPath(rec.CWD) || rec.IsSubagent {
+		return *workerFlag, nil
+	}
 
 	llmStart := time.Now()
 	ext := extract.NewExtractor(extract.ConfigFromEnv())
