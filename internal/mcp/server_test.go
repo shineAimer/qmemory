@@ -167,3 +167,24 @@ func TestMCPWindowsSystemStartupNarrowsFromInitializeURI(t *testing.T) {
 		t.Fatalf("expected skip-dir server to refuse initialize narrowing, got %s", skipSrv.LockedProject())
 	}
 }
+
+func TestMemoryRecordRedactsSecretTopicKeyWithoutCollision(t *testing.T) {
+	v, err := store.OpenVault(t.TempDir())
+	if err != nil {
+		t.Fatalf("OpenVault: %v", err)
+	}
+	defer v.Close()
+
+	srv := NewServer(v, "/workspace/acme-app")
+	r1 := srv.HandleJSON([]byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"memory_record","arguments":{"type":"rule","topic_key":"sk-1111111111111111111111","title":"第一条密钥规则","conclusion":"禁止硬编码密钥一"}}}`))
+	r2 := srv.HandleJSON([]byte(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"memory_record","arguments":{"type":"rule","topic_key":"sk-2222222222222222222222","title":"第二条密钥规则","conclusion":"禁止硬编码密钥二"}}}`))
+	r3 := srv.HandleJSON([]byte(`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"memory_record","arguments":{"type":"rule","topic_key":"payment/sk-3333333333333333333333","title":"第三条模块密钥规则","conclusion":"禁止模块键带密钥三"}}}`))
+	r4 := srv.HandleJSON([]byte(`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"memory_record","arguments":{"type":"rule","topic_key":"payment/sk-4444444444444444444444","title":"第四条模块密钥规则","conclusion":"禁止模块键带密钥四"}}}`))
+	if strings.Contains(string(r1)+string(r2)+string(r3)+string(r4), "sk-") {
+		t.Fatalf("secret leaked in memory_record response")
+	}
+	cards, err := v.ActiveCards("acme-app")
+	if err != nil || len(cards) != 4 {
+		t.Fatalf("expected 4 distinct cards without redacted topic_key collision, got %+v (err=%v)", cards, err)
+	}
+}

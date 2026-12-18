@@ -101,7 +101,7 @@ func TokenizeQueryForFTS(query string) string {
 
 	// Common Chinese filler particles in questions that add noise to OR queries
 	stopBigrams := map[string]bool{
-		"什么": true, "怎么": true, "如何": true, "为什么": true, "哪些": true,
+		"什么": true, "为什": true, "怎么": true, "如何": true, "哪些": true,
 		"之前": true, "上次": true, "那个": true, "这个": true, "一下": true,
 	}
 

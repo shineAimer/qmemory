@@ -478,3 +478,80 @@ func TestVaultLastActionSessionTimestampAndHealthCheck(t *testing.T) {
 		t.Fatalf("unexpected ActiveRules: %+v", hr.ActiveRules)
 	}
 }
+
+func TestIndexCollapsedTopicDirectoryAndSearchQuality(t *testing.T) {
+	v, err := OpenVault(t.TempDir())
+	if err != nil {
+		t.Fatalf("OpenVault: %v", err)
+	}
+	defer v.Close()
+
+	base := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	// Older cards that will be pushed into the collapsed tail of INDEX.md
+	olderSeeds := []struct {
+		topic string
+		title string
+	}{
+		{"payment/refund-lock", "退款并发锁必须按订单粒度加锁"},
+		{"payment/wechat-bill", "微信账单对账按商户单号对齐"},
+		{"payment/stored-card", "储值卡余额不足提示充值禁止拼单"},
+		{"gate-mqtt/cert-renew", "EMQX证书续期后核验四台闸机心跳"},
+		{"gate-mqtt/reconnect", "闸机断网重连退避策略"},
+		{"bugfix/删除旧容器后日志占满磁盘", "删除旧容器后需截断已删日志句柄"},
+		{"bugfix/bundle-walk-silent-skip", "离线包遍历读取失败须显式报错"},
+		{"decision/rule", "二次类型词不应进入主题目录"},
+		{"sk-1234567890abcdef123456/secret", "密钥前缀不应泄露进主题目录"},
+		{"aizasy1234567890abcdefghijklmno/gkey", "小写Google密钥前缀不应泄露进主题目录"},
+		{"13812345678/phone-leak", "手机号前缀不应泄露进主题目录"},
+	}
+	for i, s := range olderSeeds {
+		if _, err := v.UpsertCard(Card{
+			Project: "big-app", TopicKey: s.topic, Type: TypeDecision, Maturity: MaturityConfirmed,
+			Title: s.title, Conclusion: s.title,
+		}, false, base.Add(time.Duration(i)*time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Newer cards to fill the 1450-rune INDEX.md budget
+	for i := 0; i < 24; i++ {
+		if _, err := v.UpsertCard(Card{
+			Project: "big-app", TopicKey: fmt.Sprintf("recent/item-%02d", i), Type: TypeDecision, Maturity: MaturityConfirmed,
+			Title:      fmt.Sprintf("近期常规架构与接口迭代决策记录编号%02d", i),
+			Conclusion: fmt.Sprintf("常规迭代结论%02d", i),
+		}, false, base.Add(time.Duration(24+i)*time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	idx := v.ReadProjectIndexFast("big-app")
+	if !strings.Contains(idx, "覆盖主题：") {
+		t.Fatalf("expected collapsed topic directory in INDEX.md, got:\n%s", idx)
+	}
+	if !strings.Contains(idx, "payment(3)") || !strings.Contains(idx, "gate-mqtt(2)") || !strings.Contains(idx, "bundle-walk(1)") {
+		t.Fatalf("expected domain topic counts in collapsed line, got:\n%s", idx)
+	}
+	if strings.Contains(idx, "bugfix(") || strings.Contains(idx, "decision(") || strings.Contains(idx, "rule(") || strings.Contains(idx, "redacted(") {
+		t.Fatalf("expected generic/redacted prefixes to be excluded from topic directory, got:\n%s", idx)
+	}
+	if strings.Contains(idx, "sk-1234567890abcdef") || strings.Contains(idx, "aizasy123456") || strings.Contains(idx, "13812345678") {
+		t.Fatalf("expected secret/phone in topic_key to be redacted out of INDEX.md, got:\n%s", idx)
+	}
+
+	// Verify stopBigram fix for "为什么" ("为什" + "什么" both filtered out)
+	fts := TokenizeQueryForFTS("为什么储值卡支付失败")
+	if strings.Contains(fts, `"为什"`) || strings.Contains(fts, `"什么"`) {
+		t.Fatalf("expected stop bigrams for 为什么 to be filtered, got: %s", fts)
+	}
+	if !strings.Contains(fts, `"储值"`) {
+		t.Fatalf("expected domain bigrams preserved, got: %s", fts)
+	}
+
+	// Verify searching by collapsed topic name finds the hidden cards cleanly
+	sr, err := v.Search([]string{"big-app", "personal"}, "gate-mqtt", 10, false)
+	if err != nil {
+		t.Fatalf("Search gate-mqtt: %v", err)
+	}
+	if len(sr.Hits) < 2 {
+		t.Fatalf("expected >=2 gate-mqtt hits, got %+v", sr.Hits)
+	}
+}

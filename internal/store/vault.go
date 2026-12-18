@@ -19,6 +19,8 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"qmemory/internal/ingest"
+
 	_ "github.com/mattn/go-sqlite3"
 )
 
@@ -811,7 +813,12 @@ func (v *Vault) writeProjectIndexLocked(project string) error {
 		for _, c := range others {
 			line := fmt.Sprintf("- [%s] (%s/%s) %s\n", c.ID, c.Type, c.Maturity, truncateRunes(c.Title, 42))
 			if len([]rune(b.String()))+len([]rune(line)) > 1450 {
-				b.WriteString(fmt.Sprintf("- …其余 %d 张卡请通过 `memory_search` 按关键词检索\n", len(others)-shown))
+				hidden := others[shown:]
+				if topics := summarizeCollapsedTopics(hidden, 8); topics != "" {
+					b.WriteString(fmt.Sprintf("- …其余 %d 张卡覆盖主题：%s（涉及以上模块先调 `memory_search`）\n", len(hidden), topics))
+				} else {
+					b.WriteString(fmt.Sprintf("- …其余 %d 张卡请通过 `memory_search` 按关键词检索\n", len(hidden)))
+				}
 				break
 			}
 			b.WriteString(line)
@@ -823,6 +830,129 @@ func (v *Vault) writeProjectIndexLocked(project string) error {
 	}
 
 	return writeFileAtomic(indexPath, []byte(b.String()), 0o600)
+}
+
+func summarizeCollapsedTopics(hidden []Card, maxTopics int) string {
+	if len(hidden) == 0 || maxTopics <= 0 {
+		return ""
+	}
+	counts := make(map[string]int)
+	for _, c := range hidden {
+		if label := extractIndexTopic(c.TopicKey); label != "" {
+			counts[label]++
+		}
+	}
+	if len(counts) == 0 {
+		return ""
+	}
+	type topicCount struct {
+		name  string
+		count int
+	}
+	items := make([]topicCount, 0, len(counts))
+	for k, n := range counts {
+		items = append(items, topicCount{name: k, count: n})
+	}
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].count != items[j].count {
+			return items[i].count > items[j].count
+		}
+		return items[i].name < items[j].name
+	})
+	if len(items) > maxTopics {
+		items = items[:maxTopics]
+	}
+	var parts []string
+	totalRunes := 0
+	for _, it := range items {
+		seg := fmt.Sprintf("%s(%d)", it.name, it.count)
+		if totalRunes > 0 && totalRunes+len([]rune(seg))+1 > 140 {
+			break
+		}
+		parts = append(parts, seg)
+		totalRunes += len([]rune(seg)) + 1
+	}
+	return strings.Join(parts, "、")
+}
+
+func extractIndexTopic(rawTopicKey string) string {
+	redacted, _ := ingest.Redact(rawTopicKey)
+	norm := NormalizeTopicKey(redacted)
+	if norm == "" {
+		return ""
+	}
+	segs := strings.Split(norm, "/")
+	seg0 := segs[0]
+	if isGenericTopicSeg(seg0) {
+		if len(segs) < 2 {
+			return ""
+		}
+		seg1 := segs[1]
+		if seg1 == "" || isGenericTopicSeg(seg1) || !isASCIIIdentifierSlug(seg1) {
+			return ""
+		}
+		parts := strings.Split(seg1, "-")
+		if len(parts) > 2 {
+			seg1 = strings.Join(parts[:2], "-")
+		}
+		if len(seg1) > 18 {
+			seg1 = seg1[:18]
+		}
+		seg1 = strings.TrimRight(seg1, "-_")
+		if isGenericTopicSeg(seg1) {
+			return ""
+		}
+		return seg1
+	}
+	if len([]rune(seg0)) > 20 {
+		return string([]rune(seg0)[:20])
+	}
+	return seg0
+}
+
+func isGenericTopicSeg(seg string) bool {
+	if seg == "" || strings.Contains(seg, "redacted") || looksLikeOpaqueSecretSeg(seg) {
+		return true
+	}
+	switch seg {
+	case "decision", "bugfix", "correction", "rule", "general", "other":
+		return true
+	default:
+		return false
+	}
+}
+
+func looksLikeOpaqueSecretSeg(seg string) bool {
+	// Catch lowercased vendor key prefixes that survive NormalizeTopicKey (e.g. "aiza..." from "AIza...")
+	for _, p := range []string{"aiza", "akia", "ghp_", "gho_", "ghu_", "ghs_", "sk-", "eyj"} {
+		if strings.HasPrefix(seg, p) && len(seg) >= 12 {
+			return true
+		}
+	}
+	if len(seg) >= 24 && !strings.ContainsAny(seg, "-_") {
+		hasLetter, hasDigit := false, false
+		for _, r := range seg {
+			if r >= 'a' && r <= 'z' {
+				hasLetter = true
+			} else if r >= '0' && r <= '9' {
+				hasDigit = true
+			}
+		}
+		if hasLetter && hasDigit {
+			return true
+		}
+	}
+	return false
+}
+
+func isASCIIIdentifierSlug(s string) bool {
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			continue
+		}
+		return false
+	}
+	return s != ""
 }
 
 // Search executes an FTS5 BM25 search strictly restricted to `allowedProjects` (e.g. [cwdProject, "personal"]).
@@ -899,13 +1029,13 @@ FROM chunks_fts
 JOIN chunks ch ON ch.chunk_id = chunks_fts.rowid
 JOIN cards c ON c.id = ch.card_id
 WHERE chunks_fts MATCH ? AND c.project IN (%s) %s
-ORDER BY rank_score ASC, c.updated_at DESC
+ORDER BY rank_score ASC, CASE WHEN c.project = ? THEN 0 ELSE 1 END, c.updated_at DESC
 LIMIT ?`, placeholders, statusClause)
 		args = append(args, ftsExpr)
 		for _, p := range scope {
 			args = append(args, p)
 		}
-		args = append(args, limit*3)
+		args = append(args, scope[0], limit*5)
 
 		rows, err := v.db.Query(sqlStr, args...)
 		if err != nil {

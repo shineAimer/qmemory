@@ -508,6 +508,10 @@ func (s *Server) callTool(name string, rawArgs json.RawMessage) map[string]any {
 		if strings.EqualFold(args.Scope, "personal") {
 			targetProj = "personal"
 		}
+		topicKey, topicRedacted := ingest.Redact(strings.TrimSpace(args.TopicKey))
+		if topicRedacted > 0 || strings.Contains(store.NormalizeTopicKey(topicKey), "redacted") {
+			topicKey = ""
+		}
 		title, _ := ingest.Redact(strings.TrimSpace(args.Title))
 		concl, _ := ingest.Redact(strings.TrimSpace(args.Conclusion))
 		reason, _ := ingest.Redact(strings.TrimSpace(args.Reason))
@@ -518,7 +522,7 @@ func (s *Server) callTool(name string, rawArgs json.RawMessage) map[string]any {
 		}
 		card, err := s.vault.UpsertCard(store.Card{
 			Project:    targetProj,
-			TopicKey:   args.TopicKey,
+			TopicKey:   topicKey,
 			Type:       store.NormalizeCardType(args.Type),
 			Maturity:   store.NormalizeMaturity(mat),
 			Title:      title,
