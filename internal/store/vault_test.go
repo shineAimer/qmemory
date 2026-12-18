@@ -555,3 +555,75 @@ func TestIndexCollapsedTopicDirectoryAndSearchQuality(t *testing.T) {
 		t.Fatalf("expected >=2 gate-mqtt hits, got %+v", sr.Hits)
 	}
 }
+
+func TestUpsertCardMatchesNearDuplicateTitle(t *testing.T) {
+	const original = "网关转发端口8080配置方法"
+	const similar = "网关转发端口8080配置说明"
+	tests := []struct {
+		name, firstTitle, secondTitle, firstKey, secondKey string
+		secondType                                         CardType
+		merge                                              bool
+	}{
+		{"near duplicate", original, similar, "one", "two", TypeDecision, true},
+		{"different number", original, "网关转发端口9090配置说明", "one", "two", TypeDecision, false},
+		{"short", "网关日志配置", "网关日志配置项", "one", "two", TypeDecision, false},
+		{"different type", original, similar, "one", "two", TypeRule, false},
+		{"existing profile", original, similar, "profile/one", "two", TypeDecision, false},
+		{"incoming profile", original, similar, "one", "profile/two", TypeDecision, false},
+		{"reordered blocks", "abcdefghijklmno", "klmnoabcdefghij", "one", "two", TypeDecision, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			v, err := OpenVault(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer v.Close()
+			now := time.Now()
+			first, err := v.UpsertCard(Card{Project: "demo", Type: TypeDecision, TopicKey: tt.firstKey, Title: tt.firstTitle}, false, now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			second, err := v.UpsertCard(Card{Project: "demo", Type: tt.secondType, TopicKey: tt.secondKey, Title: tt.secondTitle}, false, now.Add(time.Minute))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if merged := first.ID == second.ID; merged != tt.merge {
+				t.Fatalf("merged = %v, want %v (topics %q and %q)", merged, tt.merge, first.TopicKey, second.TopicKey)
+			}
+		})
+	}
+}
+
+func TestHealthCheckFindsNearDuplicateTitles(t *testing.T) {
+	v, err := OpenVault(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+
+	now := time.Now()
+	for i, card := range []Card{
+		{Project: "demo", Type: TypeDecision, TopicKey: "one", Title: "网关转发端口8080配置方法"},
+		{Project: "demo", Type: TypeDecision, TopicKey: "two", Title: "初始化配置卡片"},
+		// Updating the existing topic directly retains both active cards.
+		{Project: "demo", Type: TypeDecision, TopicKey: "two", Title: "网关转发端口8080配置说明"},
+		{Project: "demo", Type: TypeDecision, TopicKey: "three", Title: "网关转发端口9090配置说明"},
+		{Project: "demo", Type: TypeRule, TopicKey: "four", Title: "网关转发端口8080配置方式"},
+		{Project: "demo", Type: TypeDecision, TopicKey: "profile/five", Title: "网关转发端口8080配置手册"},
+		{Project: "other", Type: TypeDecision, TopicKey: "six", Title: "网关转发端口8080配置文档"},
+	} {
+		if _, err := v.UpsertCard(card, false, now.Add(time.Duration(i)*time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	report, err := v.HealthCheck(14, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const want = "demo (decision): 网关转发端口8080配置方法 ≈ 网关转发端口8080配置说明"
+	if len(report.DuplicateTitles) != 1 || report.DuplicateTitles[0] != want {
+		t.Fatalf("DuplicateTitles = %q, want [%q]", report.DuplicateTitles, want)
+	}
+}

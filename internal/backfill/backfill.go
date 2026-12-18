@@ -294,8 +294,14 @@ func IngestSingleSession(ctx context.Context, vault *store.Vault, ext *extract.E
 	return st.Created + st.Refined + st.Superseded, st.Superseded, st.QuotesDropped, err
 }
 
-// IngestSingleSessionDetailed runs 4-question distillation and returns separate created/refined/superseded counts.
+// IngestSingleSessionDetailed runs 4-question distillation using rec.StartedAt (historical replay mode).
 func IngestSingleSessionDetailed(ctx context.Context, vault *store.Vault, ext *extract.Extractor, project, filePath string, rec *ingest.SessionRecord) (IngestStats, error) {
+	return IngestSingleSessionAt(ctx, vault, ext, project, filePath, rec, time.Time{})
+}
+
+// IngestSingleSessionAt runs 4-question distillation and stamps cards with `eventTime` when non-zero
+// (used by live Stop hooks so multi-day threads stamp today's real date instead of session start date).
+func IngestSingleSessionAt(ctx context.Context, vault *store.Vault, ext *extract.Extractor, project, filePath string, rec *ingest.SessionRecord, eventTime time.Time) (IngestStats, error) {
 	var stats IngestStats
 	existing, err := vault.ActiveCards(project)
 	if err != nil {
@@ -308,9 +314,12 @@ func IngestSingleSessionDetailed(ctx context.Context, vault *store.Vault, ext *e
 	}
 	stats.QuotesDropped = res.DroppedQuote
 
-	ts := rec.StartedAt
+	ts := eventTime.UTC()
 	if ts.IsZero() {
-		ts = time.Now().UTC()
+		ts = rec.StartedAt
+		if ts.IsZero() {
+			ts = time.Now().UTC()
+		}
 	}
 
 	if res.Brief != "" {

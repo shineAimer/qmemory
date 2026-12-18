@@ -187,3 +187,54 @@ func TestIngestSingleSessionProtectsProfileCards(t *testing.T) {
 		t.Fatalf("profile card was unexpectedly mutated: %s", readBack.Markdown)
 	}
 }
+
+func TestIngestSingleSessionAtUsesLiveEventTimestamp(t *testing.T) {
+	v, err := store.OpenVault(t.TempDir())
+	if err != nil {
+		t.Fatalf("OpenVault: %v", err)
+	}
+	defer v.Close()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		resp := map[string]any{
+			"content": []map[string]string{
+				{
+					"type": "text",
+					"text": `{"action":"save","brief":"跨天长会话新增结论","items":[{"mode":"create","scope":"project","type":"decision","maturity":"confirmed","topic_key":"hook/live-timestamp","title":"实时钩子按当前时间落盘","conclusion":"跨天会话新卡使用当前日期","reason":"避免误标为会话创建日","excluded":"","quote":"跨天长会话新结论按今天落盘","tags":["hook"]}]}`,
+				},
+			},
+		}
+		_ = json.NewEncoder(w).Encode(resp)
+	}))
+	defer srv.Close()
+
+	ext := extract.NewExtractor(extract.Config{
+		Protocol: "anthropic",
+		BaseURL:  srv.URL,
+		APIKey:   "test",
+		Model:    "deepseek/deepseek-flash",
+	})
+
+	yesterday := time.Date(2026, 12, 17, 2, 0, 0, 0, time.UTC)
+	today := time.Date(2026, 12, 18, 9, 30, 0, 0, time.UTC)
+	rec := &ingest.SessionRecord{
+		SessionID: "sess-multiday",
+		Source:    "codex",
+		StartedAt: yesterday,
+		Turns: []ingest.Turn{
+			{UserText: "跨天长会话新结论按今天落盘", FinalAnswer: "已确认按当前时间写入"},
+		},
+	}
+
+	st, err := IngestSingleSessionAt(context.Background(), v, ext, "acme-app", "/tmp/multi.jsonl", rec, today)
+	if err != nil || st.Created != 1 {
+		t.Fatalf("IngestSingleSessionAt: st=%+v err=%v", st, err)
+	}
+	cards, err := v.ActiveCards("acme-app")
+	if err != nil || len(cards) != 1 {
+		t.Fatalf("ActiveCards: %+v err=%v", cards, err)
+	}
+	if !strings.HasPrefix(cards[0].ID, "DEC-20261218-") || cards[0].UpdatedAt != today.Format(time.RFC3339) {
+		t.Fatalf("expected live card stamped with 2026-12-18, got id=%s updated_at=%s", cards[0].ID, cards[0].UpdatedAt)
+	}
+}

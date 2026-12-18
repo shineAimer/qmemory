@@ -617,8 +617,80 @@ func normalizeTitleForMatch(title string) string {
 	}, strings.TrimSpace(title))
 }
 
+func isProfileTopic(topicKey string) bool {
+	return topicKey == "profile" || strings.HasPrefix(topicKey, "profile/")
+}
+
+func isNearDuplicateTitle(normA, normB string) bool {
+	return nearDuplicateTitleScore(normA, normB) > 0
+}
+
+// nearDuplicateTitleScore averages Jaccard and normalized LCS for qualifying pairs.
+func nearDuplicateTitleScore(normA, normB string) float64 {
+	a, b := []rune(normA), []rune(normB)
+	if len(a) < 8 || len(b) < 8 {
+		return 0
+	}
+	isNumeral := func(r rune) bool {
+		if unicode.IsDigit(r) {
+			return true
+		}
+		switch r {
+		case '零', '〇', '一', '二', '两', '三', '四', '五', '六', '七', '八', '九', '十', '百', '千', '万', '亿':
+			return true
+		}
+		return false
+	}
+	numeralRuns := func(title string) string {
+		return strings.Join(strings.FieldsFunc(title, func(r rune) bool {
+			return !isNumeral(r)
+		}), " ")
+	}
+	if numeralRuns(normA) != numeralRuns(normB) {
+		return 0
+	}
+
+	bigrams := func(title []rune) map[[2]rune]struct{} {
+		pairs := make(map[[2]rune]struct{}, len(title)-1)
+		for i := 1; i < len(title); i++ {
+			pairs[[2]rune{title[i-1], title[i]}] = struct{}{}
+		}
+		return pairs
+	}
+	pairsA, pairsB := bigrams(a), bigrams(b)
+	common := 0
+	for pair := range pairsA {
+		if _, ok := pairsB[pair]; ok {
+			common++
+		}
+	}
+	jaccard := float64(common) / float64(len(pairsA)+len(pairsB)-common)
+	if jaccard < 0.54 {
+		return 0
+	}
+
+	row := make([]int, len(b)+1)
+	for _, ra := range a {
+		diagonal := 0
+		for j, rb := range b {
+			above := row[j+1]
+			if ra == rb {
+				row[j+1] = diagonal + 1
+			} else {
+				row[j+1] = max(above, row[j])
+			}
+			diagonal = above
+		}
+	}
+	lcs := float64(row[len(b)]) / float64(max(len(a), len(b)))
+	if lcs < 0.72 {
+		return 0
+	}
+	return (jaccard + lcs) / 2
+}
+
 // UpsertCard first matches an active card by project and topic key, then by
-// normalized title with the same card type within that project. It refines a
+// exact or near-duplicate normalized title with the same type. It refines a
 // match in place or archives it and creates a successor, depending on supersede.
 func (v *Vault) UpsertCard(in Card, supersede bool, now time.Time) (*Card, error) {
 	v.mu.Lock()
@@ -664,20 +736,29 @@ func (v *Vault) UpsertCard(in Card, supersede bool, now time.Time) (*Card, error
 		return nil, err
 	default:
 		title := normalizeTitleForMatch(in.Title)
-		if utf8.RuneCountInString(title) >= 4 {
+		if utf8.RuneCountInString(title) >= 4 && !isProfileTopic(in.TopicKey) {
 			cards, err := v.activeCardsLocked(in.Project)
 			if err != nil {
 				return nil, err
 			}
+			var best Card
+			bestScore := 0.0
 			for _, card := range cards {
-				normCardKey := NormalizeTopicKey(card.TopicKey)
-				if normCardKey == "profile" || strings.HasPrefix(normCardKey, "profile/") {
+				if card.Type != in.Type || isProfileTopic(card.TopicKey) {
 					continue
 				}
-				if card.Type == in.Type && normalizeTitleForMatch(card.Title) == title {
-					existID, oldAbs, in.TopicKey = card.ID, card.FilePath, card.TopicKey
+				candidate := normalizeTitleForMatch(card.Title)
+				if candidate == title {
+					best = card
 					break
 				}
+				// Candidates are ordered newest first, so equal scores keep the first.
+				if score := nearDuplicateTitleScore(title, candidate); score > bestScore {
+					best, bestScore = card, score
+				}
+			}
+			if best.ID != "" {
+				existID, oldAbs, in.TopicKey = best.ID, best.FilePath, best.TopicKey
 			}
 		}
 	}
@@ -1354,6 +1435,11 @@ ORDER BY project ASC, updated_at DESC`)
 	cutoff := now.Add(-time.Duration(staleDiscussedDays) * 24 * time.Hour)
 	titleCounts := make(map[string]int)
 	titleLabels := make(map[string]string)
+	type titleScope struct {
+		project  string
+		cardType CardType
+	}
+	nearTitles := make(map[titleScope]map[string]string)
 
 	for rows.Next() {
 		var c Card
@@ -1380,6 +1466,15 @@ ORDER BY project ASC, updated_at DESC`)
 			titleCounts[k]++
 			titleLabels[k] = fmt.Sprintf("%s (%s): %s", c.Project, c.Type, c.Title)
 		}
+		if !isProfileTopic(c.TopicKey) && utf8.RuneCountInString(norm) >= 8 {
+			scope := titleScope{c.Project, c.Type}
+			if nearTitles[scope] == nil {
+				nearTitles[scope] = make(map[string]string)
+			}
+			if _, seen := nearTitles[scope][norm]; !seen {
+				nearTitles[scope][norm] = c.Title
+			}
+		}
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -1387,6 +1482,16 @@ ORDER BY project ASC, updated_at DESC`)
 	for k, n := range titleCounts {
 		if n > 1 {
 			rep.DuplicateTitles = append(rep.DuplicateTitles, fmt.Sprintf("%s (×%d)", titleLabels[k], n))
+		}
+	}
+	for scope, titles := range nearTitles {
+		for a, titleA := range titles {
+			for b, titleB := range titles {
+				if a < b && isNearDuplicateTitle(a, b) {
+					rep.DuplicateTitles = append(rep.DuplicateTitles,
+						fmt.Sprintf("%s (%s): %s ≈ %s", scope.project, scope.cardType, titleA, titleB))
+				}
+			}
 		}
 	}
 	sort.Strings(rep.DuplicateTitles)

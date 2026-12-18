@@ -627,7 +627,7 @@ func runHook(ctx context.Context, args []string) (isWorker bool, err error) {
 
 	llmStart := time.Now()
 	ext := extract.NewExtractor(extract.ConfigFromEnv())
-	st, err := backfill.IngestSingleSessionDetailed(ctx, vault, ext, proj, tPath, rec)
+	st, err := backfill.IngestSingleSessionAt(ctx, vault, ext, proj, tPath, rec, llmStart.UTC())
 	durMS := time.Since(llmStart).Milliseconds()
 	if err != nil {
 		appendHookLog(vault.Root(), fmt.Sprintf("hook_error session=%s project=%s err=%v", sKey, proj, err))

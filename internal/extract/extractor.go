@@ -24,9 +24,10 @@ type Config struct {
 	Protocol   string // "anthropic" or "openai"
 	BaseURL    string
 	APIKey     string
-	Model      string
-	MergeModel string
-	Timeout    time.Duration
+	Model        string
+	MergeModel   string
+	Timeout      time.Duration
+	RetryBackoff time.Duration
 }
 
 // ConfigFromEnv loads extraction config, defaulting to the local Magpie DeepSeek Flash gateway (127.0.0.1:3425)
@@ -292,6 +293,9 @@ const systemPrompt = `你是一个极度克制的软件工程长期知识提炼�
 
 严格纪律（违反即失败）：
 - 宁缺毋滥（Skip First）：常规改样式、普通读代码查状态、跑构建、一次性小操作、无定论闲聊，一律返回 {"action":"skip","brief":"...","items":[]}！绝不硬凑卡片！
+- 克制粒度（防细碎卡膨胀）：
+  * bugfix 仅沉淀跨会话仍可能复发、或揭示模块隐性契约/通用根因的问题；单次临时调试、微调拼写或同类局部修补不要另建新卡，优先对已有同模块 topic_key 做 mode="refine" 合并；
+  * 单次会话最多输出 3 条最高价值卡片，聚焦最核心的决定、红线或根因。
 - 状态诚实（maturity 只能取四个值之一）：
   * discussed：仅在讨论方案/设想，尚未最终拍板实施
   * confirmed：用户明确拍板确认采用该决定/规则，但尚未改代码
@@ -391,11 +395,35 @@ func truncateRunesClean(s string, max int) string {
 	return string(r[:head]) + " … " + string(r[len(r)-tail:])
 }
 
-func (e *Extractor) callLLM(ctx context.Context, model, sysPrompt, userPrompt string) (string, error) {
-	if e.cfg.Protocol == "anthropic" {
-		return e.callAnthropic(ctx, model, sysPrompt, userPrompt)
+func isTransientNetErr(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
 	}
-	return e.callOpenAI(ctx, model, sysPrompt, userPrompt)
+	var netErr net.Error
+	return errors.As(err, &netErr)
+}
+
+func (e *Extractor) callLLM(ctx context.Context, model, sysPrompt, userPrompt string) (string, error) {
+	do := e.callOpenAI
+	if e.cfg.Protocol == "anthropic" {
+		do = e.callAnthropic
+	}
+	res, err := do(ctx, model, sysPrompt, userPrompt)
+	if err == nil || !isTransientNetErr(err) {
+		return res, err
+	}
+	backoff := e.cfg.RetryBackoff
+	if backoff <= 0 {
+		backoff = 2 * time.Second
+	}
+	timer := time.NewTimer(backoff)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return "", err
+	case <-timer.C:
+	}
+	return do(ctx, model, sysPrompt, userPrompt)
 }
 
 func (e *Extractor) callAnthropic(ctx context.Context, model, sysPrompt, userPrompt string) (string, error) {

@@ -3,10 +3,13 @@ package extract
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"qmemory/internal/ingest"
 	"qmemory/internal/store"
@@ -113,5 +116,59 @@ func TestBuildExtractionPromptHidesProfileCardsAndRedactsTopicKey(t *testing.T) 
 	}
 	if strings.Contains(prompt, "sk-1234567890abcdef123456") || strings.Contains(prompt, "sk-abcdef1234567890abcdef") {
 		t.Fatalf("expected existing card secrets (including topic_key) to be redacted before entering prompt:\n%s", prompt)
+	}
+}
+
+type fakeTimeoutErr struct{}
+
+func (fakeTimeoutErr) Error() string   { return "dial tcp 127.0.0.1:3425: i/o timeout" }
+func (fakeTimeoutErr) Timeout() bool   { return true }
+func (fakeTimeoutErr) Temporary() bool { return true }
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+func TestCallLLMTransientNetRetryAndNoRetryOnHTTP4xx(t *testing.T) {
+	var attempts atomic.Int32
+	ext := NewExtractor(Config{
+		Protocol:     "anthropic",
+		BaseURL:      "http://127.0.0.1:3425",
+		APIKey:       "test",
+		Model:        "deepseek/deepseek-flash",
+		RetryBackoff: 5 * time.Millisecond,
+	})
+	ext.client = &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			if attempts.Add(1) == 1 {
+				return nil, fakeTimeoutErr{}
+			}
+			body := `{"content":[{"type":"text","text":"{\"action\":\"skip\",\"brief\":\"ok\",\"items\":[]}"}]}`
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader(body)),
+				Header:     make(http.Header),
+			}, nil
+		}),
+	}
+	got, err := ext.callLLM(context.Background(), "m", "sys", "usr")
+	if err != nil || !strings.Contains(got, `"skip"`) || attempts.Load() != 2 {
+		t.Fatalf("expected 1 transient retry to succeed on attempt 2, got attempts=%d err=%v got=%q", attempts.Load(), err, got)
+	}
+
+	// HTTP 400 must NOT retry
+	var badAttempts atomic.Int32
+	ext.client = &http.Client{
+		Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			badAttempts.Add(1)
+			return &http.Response{
+				StatusCode: http.StatusBadRequest,
+				Body:       io.NopCloser(strings.NewReader("bad request")),
+				Header:     make(http.Header),
+			}, nil
+		}),
+	}
+	if _, err := ext.callLLM(context.Background(), "m", "sys", "usr"); err == nil || badAttempts.Load() != 1 {
+		t.Fatalf("expected HTTP 400 not to retry, got attempts=%d err=%v", badAttempts.Load(), err)
 	}
 }
