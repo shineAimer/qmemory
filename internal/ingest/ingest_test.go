@@ -205,7 +205,7 @@ func TestIsScratchPath(t *testing.T) {
 		{"/home/ubuntu/.t3/scratch", true},
 		{`\\wsl.localhost\Ubuntu-24.04\home\ubuntu\.t3\scratch\session-1`, true},
 		{`C:\Users\demo\.t3\scratch\session-2`, true},
-		{"/home/ubuntu/projects/Code/qiking/qmemory", false},
+		{"/home/demo/projects/acme-app", false},
 		{"/home/ubuntu/.t3/worktrees/qmemory/wt-1", false},
 		{"", false},
 	} {
