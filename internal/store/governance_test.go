@@ -338,6 +338,29 @@ func TestFixSelfSupersededLinks(t *testing.T) {
 	}
 }
 
+func TestFixSelfSupersededBy(t *testing.T) {
+	v := testVaultAt(t, t.TempDir())
+	now := time.Now().UTC()
+	const body = "---\r\n# 自定义章节\r\nsuperseded_by: both\r\n"
+	both := writeManualCard(t, v, "both", "---\r\nsupersedes: both\r\nsuperseded_by: both\r\n"+body)
+	only := writeManualCard(t, v, "only", "---\nsupersedes: both\nsuperseded_by: 'only'\n---\n# 保留上游")
+	fixed, err := v.FixSelfSupersededLinks("", now)
+	if err != nil || strings.Join(fixed, ",") != "both,only" {
+		t.Fatalf("fixed=%v err=%v", fixed, err)
+	}
+	a, b := readMarkdown(t, both), readMarkdown(t, only)
+	first := ParseCardMarkdown(a, "both", "personal")
+	second := ParseCardMarkdown(b, "only", "personal")
+	if !strings.HasSuffix(a, body) || first.Supersedes != "" || first.SupersededBy != "" ||
+		second.Supersedes != "both" || second.SupersededBy != "" {
+		t.Fatal("repair damaged the body or left incorrect links")
+	}
+	if again, err := v.FixSelfSupersededLinks("", now.Add(time.Hour)); err != nil || len(again) != 0 ||
+		a != readMarkdown(t, both) || b != readMarkdown(t, only) {
+		t.Fatalf("repeat fixed=%v err=%v", again, err)
+	}
+}
+
 func assertVaultContended(t *testing.T, b *Vault) {
 	t.Helper()
 	// Verify b is in its critical section while a holds the process lock,
@@ -396,5 +419,41 @@ func TestMoveAndRepairRecheckAfterLockContention(t *testing.T) {
 	a.unlockProcess()
 	if got := <-repaired; got.err != nil || strings.Join(got.ids, ",") != "target" || strings.Contains(readMarkdown(t, path), "supersedes:") {
 		t.Fatalf("missed self link: %+v", got)
+	}
+}
+
+func TestReadCardByIDKeepsHistoryInProject(t *testing.T) {
+	v := testVaultAt(t, t.TempDir())
+	now := time.Now().UTC()
+	seedStoreCard(t, v, Card{ID: "foreign", Project: "app", Title: "其他项目"}, now)
+	writeManualCard(t, v, "prev", "---\nsupersedes: foreign\n---\n# 旧版\n")
+	writeManualCard(t, v, "cur", "---\nsupersedes: prev\n---\n# 新版\n")
+	got, err := v.ReadCardByID(" cur ", true)
+	if err != nil || got.ID != "cur" || got.Project != "personal" || !strings.Contains(got.Markdown, "新版") ||
+		len(got.History) != 1 || !strings.Contains(got.History[0], "旧版") {
+		t.Fatalf("card or history mismatch: %v", err)
+	}
+	got, err = v.ReadCardByID("cur", false)
+	if err != nil || len(got.History) != 0 {
+		t.Fatalf("history should be disabled: %v", err)
+	}
+	if _, err := v.ReadCard([]string{"app"}, "cur", true); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("project scope check failed: %v", err)
+	}
+	for _, id := range []string{"", "missing", "../prev"} {
+		if _, err := v.ReadCardByID(id, true); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("unexpected error for %q: %v", id, err)
+		}
+	}
+}
+
+func TestReadResultRedactsOriginalAndHistory(t *testing.T) {
+	result := ReadResult{
+		Markdown: "# 正文\n<private>hidden</private>",
+		History:  []string{"普通文本", "# 历史\npassword=example"},
+	}
+	result.redact()
+	if result.Markdown != "# 正文\n[REDACTED]" || result.History[0] != "普通文本" || result.History[1] != "# 历史\n[REDACTED]" {
+		t.Fatal("expected redaction of both the original and historical Markdown")
 	}
 }

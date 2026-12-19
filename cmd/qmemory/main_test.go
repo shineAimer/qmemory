@@ -532,3 +532,25 @@ func TestMoveCardAndDoctorFixLinks(t *testing.T) {
 		t.Fatalf("expected repaired card ID in report output:\n%s", repBuf.String())
 	}
 }
+
+func TestRunUIRejectsNonLoopbackAndStopsOnCancel(t *testing.T) {
+	vaultDir := filepath.Join(t.TempDir(), "vault")
+	if err := runUI(context.Background(), []string{"--vault", vaultDir, "--addr", "0.0.0.0:8787"}); err == nil {
+		t.Fatal("expected runUI to reject non-loopback address 0.0.0.0")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- runUI(ctx, []string{"--vault", vaultDir, "--addr", "127.0.0.1:0"})
+	}()
+	time.Sleep(60 * time.Millisecond)
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("runUI clean shutdown returned error: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("runUI did not shut down cleanly after context cancel")
+	}
+}

@@ -118,6 +118,7 @@ Precedence: `QMEMORY_LLM_*` environment variables > `~/.local/share/qmemory/conf
 
 ```bash
 qmemory init     [--client all|claude|codex|cursor] [--apply] [--bin <path>] [--json]
+qmemory ui       [--addr 127.0.0.1:8787] [--days 7] [--stale-days 14] [--vault <dir>]
 qmemory backfill [--project <slug>] [--limit <n>] [--file <jsonl>] [--dry-run]
 qmemory retry    [--project <slug>] [--limit <n>] [--dry-run] [--vault <dir>]
 qmemory gc       [--project <slug>] [--stale-days 14] [--promote <id> --maturity confirmed | --quarantine <id>] [--json]

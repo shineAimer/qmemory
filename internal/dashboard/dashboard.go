@@ -16,7 +16,7 @@ import (
 	"qmemory/internal/telemetry"
 )
 
-// Input bundles read-only data needed to render an offline HTML dashboard.
+// Input bundles read-only data needed to render an offline or interactive HTML dashboard.
 type Input struct {
 	GeneratedAt time.Time
 	VaultRoot   string
@@ -25,6 +25,8 @@ type Input struct {
 	Cards       []store.Card
 	Telemetry   telemetry.Summary
 	Health      *store.HealthReport
+	Interactive bool
+	CSRFToken   string
 }
 
 type cardDTO struct {
@@ -63,20 +65,22 @@ type chainDTO struct {
 }
 
 type payloadDTO struct {
-	GeneratedAt string            `json:"generated_at"`
-	Days        int               `json:"days"`
-	StaleDays   int               `json:"stale_days"`
-	TotalActive int               `json:"total_active"`
-	TotalArch   int               `json:"total_archived"`
-	Sessions    int               `json:"sessions"`
-	FailedHooks int               `json:"failed_hooks"`
+	GeneratedAt string              `json:"generated_at"`
+	Days        int                 `json:"days"`
+	StaleDays   int                 `json:"stale_days"`
+	Interactive bool                `json:"interactive,omitempty"`
+	CSRFToken   string              `json:"csrf_token,omitempty"`
+	TotalActive int                 `json:"total_active"`
+	TotalArch   int                 `json:"total_archived"`
+	Sessions    int                 `json:"sessions"`
+	FailedHooks int                 `json:"failed_hooks"`
 	MCP         telemetry.MCPStats  `json:"mcp"`
 	Hook        telemetry.HookStats `json:"hook"`
 	TopReads    []telemetry.Count   `json:"top_reads"`
 	ZeroHits    []telemetry.Count   `json:"zero_hits"`
-	Projects    []projectDTO      `json:"projects"`
-	Chains      []chainDTO        `json:"chains"`
-	Cards       []cardDTO         `json:"cards"`
+	Projects    []projectDTO        `json:"projects"`
+	Chains      []chainDTO          `json:"chains"`
+	Cards       []cardDTO           `json:"cards"`
 }
 
 var pageTmpl = template.Must(template.New("dashboard").Parse(dashboardHTML))
@@ -173,6 +177,8 @@ func RenderHTML(w io.Writer, in Input) error {
 		GeneratedAt: now.Format("2006-01-02 15:04Z"),
 		Days:        days,
 		StaleDays:   staleDays,
+		Interactive: in.Interactive,
+		CSRFToken:   in.CSRFToken,
 		TotalActive: totalActive,
 		TotalArch:   totalArch,
 		Sessions:    sessions,
@@ -336,13 +342,29 @@ input[type="search"]:focus, select:focus { border-color: var(--accent); }
 .card-foot { display: flex; justify-content: space-between; font-size: 11px; color: var(--muted); font-family: ui-monospace, monospace; margin-top: auto; padding-top: 6px; border-top: 1px dashed var(--border); }
 .cmd { margin-top: 6px; font-size: 11px; font-family: ui-monospace, monospace; background: var(--surface-2); padding: 5px 8px; border-radius: 6px; color: var(--warn); overflow-x: auto; white-space: nowrap; }
 .empty { color: var(--muted); font-size: 13px; padding: 12px 0; }
+.actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+button.btn { background: var(--surface-2); color: var(--text); border: 1px solid var(--border); border-radius: 7px; padding: 5px 10px; font-size: 12px; cursor: pointer; }
+button.btn:hover { border-color: var(--accent); color: var(--accent); }
+button.btn.ok { border-color: rgba(52,211,153,0.45); color: var(--ok); }
+button.btn.warn { border-color: rgba(251,191,36,0.45); color: var(--warn); }
+.head-actions { display: flex; gap: 8px; align-items: center; }
+.drawer-mask { position: fixed; inset: 0; background: rgba(2,6,23,0.68); display: none; justify-content: flex-end; z-index: 50; }
+.drawer-mask.open { display: flex; }
+.drawer { width: min(680px, 94vw); height: 100%; background: var(--surface); border-left: 1px solid var(--border); padding: 20px; overflow-y: auto; display: flex; flex-direction: column; gap: 12px; }
+.drawer-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; border-bottom: 1px solid var(--border); padding-bottom: 10px; }
+.drawer pre { background: var(--bg); border: 1px solid var(--border); border-radius: 10px; padding: 14px; font-size: 13px; white-space: pre-wrap; word-break: break-word; overflow-x: auto; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; margin: 0; }
+.toast { position: fixed; right: 20px; bottom: 20px; background: var(--surface-2); border: 1px solid var(--accent); color: var(--text); padding: 10px 14px; border-radius: 10px; font-size: 13px; display: none; z-index: 60; }
+.toast.show { display: block; }
 </style>
 </head>
 <body>
 <div class="wrap">
   <header>
-    <h1>QMemory 知识星图与健康看板</h1>
-    <div class="meta">离线快照生成于 {{.GeneratedAt}} · 本地只读零外链</div>
+    <div>
+      <h1>QMemory 知识星图与健康看板</h1>
+      <div class="meta" id="mode-meta">离线快照生成于 {{.GeneratedAt}} · 本地只读零外链</div>
+    </div>
+    <div class="head-actions" id="head-actions"></div>
   </header>
   <section class="kpis" id="kpis"></section>
   <section class="grid-2">
@@ -377,11 +399,60 @@ input[type="search"]:focus, select:focus { border-color: var(--accent); }
     <div class="cards" id="cards"></div>
   </section>
 </div>
+<div class="drawer-mask" id="drawer-mask">
+  <aside class="drawer">
+    <div class="drawer-head">
+      <strong id="drawer-title">卡片详情</strong>
+      <button class="btn" id="drawer-close">关闭</button>
+    </div>
+    <div class="actions" id="drawer-actions"></div>
+    <pre id="drawer-body"></pre>
+    <div id="drawer-history"></div>
+  </aside>
+</div>
+<div class="toast" id="toast"></div>
 <script id="qmemory-data" type="application/json">{{.DataJSON}}</script>
 <script>
-const D = JSON.parse(document.getElementById('qmemory-data').textContent);
+let D = JSON.parse(document.getElementById('qmemory-data').textContent);
+const INTERACTIVE = Boolean(D.interactive);
+const CSRF = D.csrf_token || '';
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const pct = (v) => (v * 100).toFixed(1) + '%';
+
+const toastEl = document.getElementById('toast');
+let toastTimer = null;
+function showToast(msg) {
+  toastEl.textContent = msg;
+  toastEl.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => toastEl.classList.remove('show'), 2600);
+}
+
+async function apiPost(path, body) {
+  const res = await fetch(path, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-QMemory-Token': CSRF },
+    body: JSON.stringify(body || {}),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+  return data;
+}
+
+if (INTERACTIVE) {
+  document.getElementById('mode-meta').textContent = '本地交互模式（127.0.0.1 仅本机）· 实时读写 Markdown 原件';
+  document.getElementById('head-actions').innerHTML =
+    '<button class="btn" id="btn-fix-links">一键修复自引用断链</button>' +
+    '<button class="btn ok" id="btn-refresh">刷新快照</button>';
+  document.getElementById('btn-refresh').addEventListener('click', () => location.reload());
+  document.getElementById('btn-fix-links').addEventListener('click', async () => {
+    try {
+      const r = await apiPost('/api/doctor/fix-links', {});
+      showToast('断链自愈完成：修复 ' + (r.fixed ? r.fixed.length : 0) + ' 张');
+      setTimeout(() => location.reload(), 600);
+    } catch (e) { showToast('修复失败: ' + e.message); }
+  });
+}
 
 const staleCount = D.cards.filter(c => c.stale).length;
 document.getElementById('kpis').innerHTML = [
@@ -421,6 +492,68 @@ const qEl = document.getElementById('q');
 const typeEl = document.getElementById('f-type');
 const statusEl = document.getElementById('f-status');
 
+const drawerMask = document.getElementById('drawer-mask');
+const drawerTitle = document.getElementById('drawer-title');
+const drawerBody = document.getElementById('drawer-body');
+const drawerActions = document.getElementById('drawer-actions');
+const drawerHistory = document.getElementById('drawer-history');
+document.getElementById('drawer-close').addEventListener('click', () => drawerMask.classList.remove('open'));
+drawerMask.addEventListener('click', (e) => { if (e.target === drawerMask) drawerMask.classList.remove('open'); });
+
+async function openCardDrawer(card) {
+  drawerTitle.textContent = card.id + ' · ' + card.title;
+  drawerBody.textContent = '加载中...';
+  drawerHistory.innerHTML = '';
+  drawerActions.innerHTML = '';
+  drawerMask.classList.add('open');
+  try {
+    const res = await fetch('/api/card?id=' + encodeURIComponent(card.id));
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+    drawerBody.textContent = data.markdown || '';
+    if (Array.isArray(data.history) && data.history.length) {
+      drawerHistory.innerHTML = '<div class="meta" style="margin:8px 0">历史替代旧版 (' + data.history.length + ')</div>' +
+        data.history.map(h => '<pre style="margin-bottom:8px">'+esc(h)+'</pre>').join('');
+    }
+    if (card.status === 'active') {
+      const wrap = document.createElement('div');
+      wrap.className = 'actions';
+      if (card.maturity === 'discussed') {
+        const btnP = document.createElement('button');
+        btnP.className = 'btn ok';
+        btnP.textContent = '晋升为 confirmed';
+        btnP.onclick = async () => {
+          try { await apiPost('/api/cards/promote', { id: card.id, maturity: 'confirmed' }); showToast('已晋升 ' + card.id); setTimeout(() => location.reload(), 450); }
+          catch (e) { showToast('晋升失败: ' + e.message); }
+        };
+        wrap.appendChild(btnP);
+      }
+      const btnM = document.createElement('button');
+      btnM.className = 'btn';
+      btnM.textContent = '迁移项目';
+      btnM.onclick = async () => {
+        const to = prompt('输入目标项目名（如 kubo / personal）:', card.project);
+        if (!to || to.trim() === '' || to.trim() === card.project) return;
+        try { await apiPost('/api/cards/move', { id: card.id, to: to.trim() }); showToast('已迁至 ' + to.trim()); setTimeout(() => location.reload(), 450); }
+        catch (e) { showToast('迁移失败: ' + e.message); }
+      };
+      wrap.appendChild(btnM);
+      const btnQ = document.createElement('button');
+      btnQ.className = 'btn warn';
+      btnQ.textContent = '可逆隔离';
+      btnQ.onclick = async () => {
+        if (!confirm('确认将 ' + card.id + ' 移入 quarantine/（可随时手工移回恢复）？')) return;
+        try { await apiPost('/api/cards/quarantine', { id: card.id }); showToast('已隔离 ' + card.id); setTimeout(() => location.reload(), 450); }
+        catch (e) { showToast('隔离失败: ' + e.message); }
+      };
+      wrap.appendChild(btnQ);
+      drawerActions.appendChild(wrap);
+    }
+  } catch (e) {
+    drawerBody.textContent = '加载失败: ' + e.message;
+  }
+}
+
 function renderCards() {
   const q = qEl.value.trim().toLowerCase();
   const fp = projSel.value;
@@ -445,16 +578,24 @@ function renderCards() {
     return;
   }
   box.innerHTML = list.slice(0, 200).map(c => {
-    const cmd = c.stale ? '<div class="cmd">qmemory gc --promote '+esc(c.id)+' --maturity confirmed &nbsp;|&nbsp; qmemory gc --quarantine '+esc(c.id)+'</div>' : '';
+    const cmd = !INTERACTIVE && c.stale ? '<div class="cmd">qmemory gc --promote '+esc(c.id)+' --maturity confirmed &nbsp;|&nbsp; qmemory gc --quarantine '+esc(c.id)+'</div>' : '';
+    const act = INTERACTIVE ? '<div class="actions"><button class="btn" data-open="'+esc(c.id)+'">查看原件 / 治理</button></div>' : '';
     return '<article class="card '+(c.stale?'stale':'')+'">' +
       '<div class="card-top"><span class="card-id">'+esc(c.id)+'</span><div><span class="pill t-'+esc(c.type)+'">'+esc(c.type)+'</span> '+(c.stale?'<span class="pill m-stale">超期草稿</span>':'<span class="pill">'+esc(c.maturity)+'</span>')+'</div></div>' +
       '<div class="card-title">'+esc(c.title)+'</div>' +
       '<div class="card-sum">'+esc(c.summary)+'</div>' +
-      cmd +
+      cmd + act +
       '<div class="card-foot"><span>'+esc(c.project)+' · '+esc(c.topic_key)+'</span><span>'+esc((c.updated_at||'').slice(0,10))+'</span></div>' +
     '</article>';
   }).join('');
 }
+
+document.getElementById('cards').addEventListener('click', (e) => {
+  const btn = e.target.closest('button[data-open]');
+  if (!btn) return;
+  const card = D.cards.find(c => c.id === btn.dataset.open);
+  if (card) openCardDrawer(card);
+});
 
 [qEl, projSel, typeEl, statusEl].forEach(el => el.addEventListener('input', renderCards));
 renderCards();

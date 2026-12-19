@@ -99,4 +99,23 @@ func TestRenderHTMLRedactsEscapesAndBuildsChains(t *testing.T) {
 	if len(parsed.Chains) != 1 || len(parsed.Chains[0].Nodes) != 2 || parsed.TotalActive != 2 || parsed.TotalArch != 1 {
 		t.Fatalf("unexpected parsed payload: %+v", parsed)
 	}
+	if parsed.Interactive || parsed.CSRFToken != "" {
+		t.Fatalf("expected offline render to omit interactive flags, got %+v", parsed)
+	}
+
+	// Interactive mode embeds interactive flag and CSRF token
+	var liveBuf bytes.Buffer
+	if err := RenderHTML(&liveBuf, Input{
+		GeneratedAt: now,
+		Days:        7,
+		StaleDays:   14,
+		Cards:       cards,
+		Interactive: true,
+		CSRFToken:   "tok-abc123",
+	}); err != nil {
+		t.Fatalf("RenderHTML interactive: %v", err)
+	}
+	if !strings.Contains(liveBuf.String(), `"interactive":true`) || !strings.Contains(liveBuf.String(), `"csrf_token":"tok-abc123"`) {
+		t.Fatalf("interactive render missing expected interactive fields")
+	}
 }

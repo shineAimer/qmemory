@@ -983,7 +983,7 @@ func (v *Vault) FixSelfSupersededLinks(project string, now time.Time) (fixed []s
 		}
 	}()
 	for _, c := range cards {
-		if c.Supersedes == "" || c.Supersedes != c.ID {
+		if c.ID == "" || (c.Supersedes != c.ID && c.SupersededBy != c.ID) {
 			continue
 		}
 		rel, err := filepath.Rel(v.root, c.FilePath)
@@ -1000,10 +1000,17 @@ func (v *Vault) FixSelfSupersededLinks(project string, now time.Time) (fixed []s
 		}
 		fallback := strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
 		card := ParseCardMarkdown(string(raw), fallback, c.Project)
-		if card.ID != c.ID || card.Supersedes != c.ID {
+		if card.ID != c.ID || (card.Supersedes != c.ID && card.SupersededBy != c.ID) {
 			return fixed, ErrNotFound
 		}
-		md, _ := ingest.Redact(editedMarkdown(string(raw), "supersedes", "", updated))
+		md := string(raw)
+		if card.Supersedes == c.ID {
+			md = editedMarkdown(md, "supersedes", "", updated)
+		}
+		if card.SupersededBy == c.ID {
+			md = editedMarkdown(md, "superseded_by", "", updated)
+		}
+		md, _ = ingest.Redact(md)
 		if err := writeFileAtomic(path, []byte(md), 0600); err != nil {
 			return fixed, err
 		}
@@ -1698,6 +1705,49 @@ func (v *Vault) ReadCard(allowedProjects []string, cardID string, includeHistory
 		return nil, err
 	}
 
+	return v.readCardLocked(allowedProjects, cardID, includeHistory)
+}
+
+// ReadCardByID is for the local administrator CLI and UI only. MCP callers
+// must use ReadCard with their explicit project scope.
+func (v *Vault) ReadCardByID(cardID string, includeHistory bool) (*ReadResult, error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+
+	cardID = strings.TrimSpace(cardID)
+	if cardID == "" {
+		return nil, ErrNotFound
+	}
+	if _, err := v.syncLocked(); err != nil {
+		return nil, err
+	}
+	var project string
+	err := v.db.QueryRow(`SELECT project FROM cards WHERE id=?`, cardID).Scan(&project)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	res, err := v.readCardLocked([]string{project}, cardID, includeHistory)
+	if err != nil {
+		return nil, err
+	}
+	res.redact()
+	return res, nil
+}
+
+func (res *ReadResult) redact() {
+	res.ID, _ = ingest.Redact(res.ID)
+	res.Project, _ = ingest.Redact(res.Project)
+	res.FilePath, _ = ingest.Redact(res.FilePath)
+	res.Markdown, _ = ingest.Redact(res.Markdown)
+	for i, md := range res.History {
+		res.History[i], _ = ingest.Redact(md)
+	}
+}
+
+func (v *Vault) readCardLocked(allowedProjects []string, cardID string, includeHistory bool) (*ReadResult, error) {
 	scope := sanitizeScope(allowedProjects)
 	if len(scope) == 0 {
 		return nil, ErrAccessDenied

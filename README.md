@@ -155,12 +155,13 @@ qmemory sync --rebuild
 qmemory search --cwd /workspace/acme-app "支付规则"
 qmemory read --cwd /workspace/acme-app --history <CARD_ID>
 
-# 7. 查看知识库统计、健康体检、修复自引用断链与生成零依赖离线 HTML 知识看板
+# 7. 查看知识库统计、健康体检、修复自引用断链、离线 HTML 看板或本地交互 UI
 qmemory status
 qmemory report --days 7
 qmemory doctor --fix-links
 qmemory report --days 7 --cwd /workspace/acme-app --json
 qmemory report --days 7 --html --out /tmp/qmemory-dashboard.html
+qmemory ui --addr 127.0.0.1:8787
 
 # 8. 启动按 CWD 硬隔离的 stdio MCP 服务
 qmemory mcp

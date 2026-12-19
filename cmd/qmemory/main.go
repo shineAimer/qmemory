@@ -10,6 +10,8 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -28,6 +30,7 @@ import (
 	"qmemory/internal/setup"
 	"qmemory/internal/store"
 	"qmemory/internal/telemetry"
+	"qmemory/internal/ui"
 )
 
 func main() {
@@ -62,6 +65,8 @@ func main() {
 		err = runGC(args)
 	case "move":
 		err = runMove(args)
+	case "ui":
+		err = runUI(ctx, args)
 	case "init":
 		err = runInit(args)
 	case "index":
@@ -1454,6 +1459,62 @@ func runMoveTo(args []string, out io.Writer) error {
 	return err
 }
 
+func runUI(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("ui", flag.ContinueOnError)
+	vaultDir := fs.String("vault", "", "Vault directory")
+	addr := fs.String("addr", "127.0.0.1:8787", "Loopback listen address (e.g. 127.0.0.1:8787 or 127.0.0.1:0)")
+	days := fs.Int("days", 7, "Telemetry aggregation window in days")
+	staleDays := fs.Int("stale-days", 14, "Flag discussed cards older than this many days")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if err := ui.ValidateListenAddr(*addr); err != nil {
+		return err
+	}
+	vault, err := openDefaultVault(*vaultDir)
+	if err != nil {
+		return err
+	}
+	defer vault.Close()
+
+	srv, err := ui.NewServer(ui.Options{
+		Vault:     vault,
+		Days:      *days,
+		StaleDays: *staleDays,
+		RenderPage: func(w io.Writer, in dashboard.Input, csrfToken string) error {
+			in.Interactive = true
+			in.CSRFToken = csrfToken
+			return dashboard.RenderHTML(w, in)
+		},
+	})
+	if err != nil {
+		return err
+	}
+
+	ln, err := net.Listen("tcp", *addr)
+	if err != nil {
+		return err
+	}
+	defer ln.Close()
+
+	httpSrv := &http.Server{
+		Handler:           srv.Handler(),
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+	go func() {
+		<-ctx.Done()
+		shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = httpSrv.Shutdown(shutCtx)
+	}()
+
+	fmt.Fprintf(os.Stdout, "QMemory interactive UI listening on http://%s (loopback only, press Ctrl+C to stop)\n", ln.Addr().String())
+	if err := httpSrv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		return err
+	}
+	return nil
+}
+
 func runInit(args []string) error {
 	return runInitTo(args, os.Stdout)
 }
@@ -1511,10 +1572,11 @@ func runInitTo(args []string, out io.Writer) error {
 }
 
 func printUsage() {
-	fmt.Fprintln(os.Stderr, `qmemory v0.7 - Local-first Markdown + SQLite FTS5 Knowledge Base
+	fmt.Fprintln(os.Stderr, `qmemory v0.8 - Local-first Markdown + SQLite FTS5 Knowledge Base
 
 Commands:
   qmemory init     [--client all|claude|codex|cursor] [--apply] [--bin <path>] [--json]
+  qmemory ui       [--addr 127.0.0.1:8787] [--days 7] [--stale-days 14] [--vault <dir>]
   qmemory backfill [--project <slug>] [--limit <n>] [--file <jsonl>] [--dry-run]
   qmemory retry    [--project <slug>] [--limit <n>] [--dry-run] [--vault <dir>]
   qmemory gc       [--project <slug>] [--stale-days 14] [--promote <id> --maturity confirmed | --quarantine <id>] [--json] [--vault <dir>]
