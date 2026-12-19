@@ -96,6 +96,11 @@ func Append(vaultRoot string, ev Event) error {
 	if ev.TS.IsZero() {
 		ev.TS = time.Now().UTC()
 	}
+	ev.Kind = cleanText(ev.Kind, 40)
+	ev.Project = cleanText(ev.Project, 80)
+	ev.SessionKey = cleanText(ev.SessionKey, 120)
+	ev.CardID = cleanText(ev.CardID, 80)
+	ev.Action = cleanText(ev.Action, 40)
 	ev.Query = cleanText(ev.Query, 120)
 	ev.Error = cleanText(ev.Error, 200)
 	line, err := json.Marshal(ev)
@@ -175,14 +180,18 @@ func ReadWindow(vaultRoot string, since time.Time) ([]Event, error) {
 }
 
 type MCPStats struct {
-	Handshakes int     `json:"handshakes"`
-	Searches   int     `json:"searches"`
-	Hits       int     `json:"hits"`
-	HitRate    float64 `json:"hit_rate"`
-	Reads      int     `json:"reads"`
-	Writes     int     `json:"writes"`
-	AvgMS      float64 `json:"avg_ms"`
-	durationMS int64
+	Handshakes    int     `json:"handshakes"`
+	HandshakeHits int     `json:"handshake_hits"`
+	HandshakeRate float64 `json:"handshake_rate"`
+	Searches      int     `json:"searches"`
+	Hits          int     `json:"hits"`
+	HitRate       float64 `json:"hit_rate"`
+	Reads         int     `json:"reads"`
+	ReadHits      int     `json:"read_hits"`
+	ReadRate      float64 `json:"read_rate"`
+	Writes        int     `json:"writes"`
+	AvgMS         float64 `json:"avg_ms"`
+	durationMS    int64
 }
 
 type HookStats struct {
@@ -230,6 +239,9 @@ func (stats *ProjectStats) add(ev Event) {
 	switch eventKind(ev) {
 	case "mcp_initialize", "mcp_handshake", "mcp_init":
 		mcp.Handshakes++
+		if ev.Hit || ev.IndexBytes > 0 {
+			mcp.HandshakeHits++
+		}
 	case "mcp_search":
 		mcp.Searches++
 		if ev.Hit || ev.Hits > 0 {
@@ -237,6 +249,9 @@ func (stats *ProjectStats) add(ev Event) {
 		}
 	case "mcp_read":
 		mcp.Reads++
+		if ev.Error == "" {
+			mcp.ReadHits++
+		}
 	case "mcp_record", "mcp_write":
 		mcp.Writes++
 	case "hook":
@@ -247,6 +262,8 @@ func (stats *ProjectStats) add(ev Event) {
 		switch ev.Action {
 		case "debounce", "debounced":
 			hook.Debounced++
+			return
+		case "queued":
 			return
 		case "skip", "skipped":
 			hook.Skipped++
@@ -265,8 +282,14 @@ func (stats *ProjectStats) add(ev Event) {
 
 func (stats *ProjectStats) finish() {
 	mcp, hook := &stats.MCP, &stats.Hook
+	if mcp.Handshakes > 0 {
+		mcp.HandshakeRate = float64(mcp.HandshakeHits) / float64(mcp.Handshakes)
+	}
 	if mcp.Searches > 0 {
 		mcp.HitRate = float64(mcp.Hits) / float64(mcp.Searches)
+	}
+	if mcp.Reads > 0 {
+		mcp.ReadRate = float64(mcp.ReadHits) / float64(mcp.Reads)
 	}
 	if n := mcp.Handshakes + mcp.Searches + mcp.Reads + mcp.Writes; n > 0 {
 		mcp.AvgMS = float64(mcp.durationMS) / float64(n)

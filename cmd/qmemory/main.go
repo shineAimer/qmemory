@@ -54,6 +54,8 @@ func main() {
 		}
 		_ = hookErr
 		return
+	case "retry":
+		err = runRetry(ctx, args)
 	case "index":
 		err = runIndex(args)
 	case "sync":
@@ -336,12 +338,7 @@ func appendHookLog(vaultRoot, msg string) {
 var debounceSeq uint64
 
 func hookDigest(proj string, rec *ingest.SessionRecord) string {
-	h := sha256.New()
-	_, _ = io.WriteString(h, proj+"\n")
-	for _, t := range rec.Turns {
-		_, _ = io.WriteString(h, t.UserText+"\n"+t.FinalAnswer+"\n")
-	}
-	return hex.EncodeToString(h.Sum(nil))
+	return backfill.SessionDigest(proj, rec)
 }
 
 func sessionHashPrefix(sessionKey string) string {
@@ -377,6 +374,22 @@ func tryLockSessionIngest(vaultRoot, sessionKey string) (unlock func(), busy boo
 	}, false
 }
 
+func withDebounceMarkerLock(dir, sessionKey string, fn func() error) error {
+	lockPath := filepath.Join(dir, sessionHashPrefix(sessionKey)+".tok.lock")
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		return err
+	}
+	defer func() {
+		_ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+	}()
+	return fn()
+}
+
 // debounceHookWorker performs trailing-edge coalescing for rapid turns in the same session:
 // if the session was ingested within `cooldown` (or forceWait is true because another worker
 // is currently calling the LLM for this session), it writes a per-session marker and waits;
@@ -404,20 +417,26 @@ func debounceHookWorker(ctx context.Context, vaultRoot, sessionKey string, coold
 	markerPath := filepath.Join(dir, sessionHashPrefix(sessionKey)+".tok")
 	token := fmt.Sprintf("%d-%d-%d", os.Getpid(), time.Now().UnixNano(), atomic.AddUint64(&debounceSeq, 1))
 
-	tmp, err := os.CreateTemp(dir, ".tok-*")
-	if err != nil {
-		return true, false, false // fail-open
-	}
-	tmpPath := tmp.Name()
-	_, wErr := tmp.WriteString(token)
-	_ = tmp.Chmod(0o600)
-	_ = tmp.Close()
-	if wErr != nil {
-		_ = os.Remove(tmpPath)
-		return true, false, false // fail-open
-	}
-	if err := os.Rename(tmpPath, markerPath); err != nil {
-		_ = os.Remove(tmpPath)
+	writeErr := withDebounceMarkerLock(dir, sessionKey, func() error {
+		tmp, err := os.CreateTemp(dir, ".tok-*")
+		if err != nil {
+			return err
+		}
+		tmpPath := tmp.Name()
+		_, wErr := tmp.WriteString(token)
+		_ = tmp.Chmod(0o600)
+		_ = tmp.Close()
+		if wErr != nil {
+			_ = os.Remove(tmpPath)
+			return wErr
+		}
+		if err := os.Rename(tmpPath, markerPath); err != nil {
+			_ = os.Remove(tmpPath)
+			return err
+		}
+		return nil
+	})
+	if writeErr != nil {
 		return true, false, false // fail-open
 	}
 
@@ -425,19 +444,30 @@ func debounceHookWorker(ctx context.Context, vaultRoot, sessionKey string, coold
 	defer timer.Stop()
 	select {
 	case <-ctx.Done():
-		if got, rErr := os.ReadFile(markerPath); rErr == nil && string(got) == token {
-			_ = os.Remove(markerPath)
-		}
+		_ = withDebounceMarkerLock(dir, sessionKey, func() error {
+			if got, rErr := os.ReadFile(markerPath); rErr == nil && string(got) == token {
+				_ = os.Remove(markerPath)
+			}
+			return nil
+		})
 		return false, true, true
 	case <-timer.C:
 	}
 
-	got, readErr := os.ReadFile(markerPath)
-	if readErr != nil || string(got) != token {
-		return false, true, false
+	claimed := false
+	checkErr := withDebounceMarkerLock(dir, sessionKey, func() error {
+		got, readErr := os.ReadFile(markerPath)
+		if readErr != nil || string(got) != token {
+			return nil
+		}
+		_ = os.Remove(markerPath)
+		claimed = true
+		return nil
+	})
+	if checkErr != nil {
+		return true, true, false // fail-open on transient lock error
 	}
-	_ = os.Remove(markerPath)
-	return true, true, false
+	return claimed, true, false
 }
 
 // acquireHookSessionLock coordinates per-session locking and trailing-edge cooldown waiting.
@@ -475,7 +505,7 @@ func acquireHookSessionLock(
 			unlockFn()
 		}
 		if cooldown <= 0 {
-			return nil, latestRec, latestDigest, "debounced"
+			return nil, latestRec, latestDigest, "busy"
 		}
 		proceed, waited, cancelled := debounceHookWorker(ctx, vault.Root(), sKey, cooldown, lastAt, forceWait)
 		if cancelled {
@@ -497,7 +527,7 @@ func acquireHookSessionLock(
 			}
 		}
 	}
-	return nil, latestRec, latestDigest, "debounced"
+	return nil, latestRec, latestDigest, "busy"
 }
 
 func runHook(ctx context.Context, args []string) (isWorker bool, err error) {
@@ -608,12 +638,28 @@ func runHook(ctx context.Context, args []string) (isWorker bool, err error) {
 	}
 	unlockSession, latestRec, latestDigest, lockAction := acquireHookSessionLock(ctx, vault, proj, sKey, cooldown, rec, digest, reparse)
 	if lockAction != "proceed" || unlockSession == nil {
-		if lockAction == "debounced" {
+		switch lockAction {
+		case "debounced":
 			_ = telemetry.Append(vault.Root(), telemetry.Event{
 				Kind:       "hook",
 				Project:    proj,
 				SessionKey: sKey,
 				Action:     "debounced",
+			})
+		case "busy":
+			_ = vault.RecordFailedHook(store.FailedHook{
+				SessionKey:     sKey,
+				Project:        proj,
+				TranscriptPath: tPath,
+				CWDHint:        cwdHint,
+				LastError:      "session lock busy after retries; queued for retry",
+			})
+			appendHookLog(vault.Root(), fmt.Sprintf("hook_queued session=%s project=%s reason=lock_busy", sKey, proj))
+			_ = telemetry.Append(vault.Root(), telemetry.Event{
+				Kind:       "hook",
+				Project:    proj,
+				SessionKey: sKey,
+				Action:     "queued",
 			})
 		}
 		return *workerFlag, nil
@@ -624,12 +670,23 @@ func runHook(ctx context.Context, args []string) (isWorker bool, err error) {
 	if ingest.IsScratchPath(rec.CWD) || rec.IsSubagent {
 		return *workerFlag, nil
 	}
+	if already, aErr := vault.IsSessionIngested(sKey, digest); aErr == nil && already {
+		_ = vault.ClearFailedHook(sKey)
+		return *workerFlag, nil
+	}
 
 	llmStart := time.Now()
 	ext := extract.NewExtractor(extract.ConfigFromEnv())
 	st, err := backfill.IngestSingleSessionAt(ctx, vault, ext, proj, tPath, rec, llmStart.UTC())
 	durMS := time.Since(llmStart).Milliseconds()
 	if err != nil {
+		_ = vault.RecordFailedHook(store.FailedHook{
+			SessionKey:     sKey,
+			Project:        proj,
+			TranscriptPath: tPath,
+			CWDHint:        cwdHint,
+			LastError:      err.Error(),
+		})
 		appendHookLog(vault.Root(), fmt.Sprintf("hook_error session=%s project=%s err=%v", sKey, proj, err))
 		_ = telemetry.Append(vault.Root(), telemetry.Event{
 			Kind:       "hook",
@@ -647,6 +704,17 @@ func runHook(ctx context.Context, args []string) (isWorker bool, err error) {
 		action = "saved"
 	}
 	markErr := vault.MarkSessionIngested(sKey, rec.Source, proj, tPath, digest, totalMut)
+	if markErr == nil {
+		_ = vault.ClearFailedHook(sKey)
+	} else {
+		_ = vault.RecordFailedHook(store.FailedHook{
+			SessionKey:     sKey,
+			Project:        proj,
+			TranscriptPath: tPath,
+			CWDHint:        cwdHint,
+			LastError:      "mark ingested: " + markErr.Error(),
+		})
+	}
 	appendHookLog(vault.Root(), fmt.Sprintf("hook_ok session=%s project=%s created=%d refined=%d superseded=%d dropped=%d", sKey, proj, st.Created, st.Refined, st.Superseded, st.QuotesDropped))
 	_ = telemetry.Append(vault.Root(), telemetry.Event{
 		Kind:          "hook",
@@ -660,6 +728,200 @@ func runHook(ctx context.Context, args []string) (isWorker bool, err error) {
 		DurationMS:    durMS,
 	})
 	return *workerFlag, markErr
+}
+
+type retryReport struct {
+	Queued          int                `json:"queued"`
+	Succeeded       int                `json:"succeeded"`
+	Failed          int                `json:"failed"`
+	AlreadyIngested int                `json:"already_ingested"`
+	Pruned          int                `json:"pruned"`
+	SkippedBusy     int                `json:"skipped_busy"`
+	Created         int                `json:"created"`
+	Refined         int                `json:"refined"`
+	Superseded      int                `json:"superseded"`
+	DryRun          bool               `json:"dry_run,omitempty"`
+	Items           []store.FailedHook `json:"items,omitempty"`
+}
+
+func runRetry(ctx context.Context, args []string) error {
+	return runRetryTo(ctx, args, os.Stdout)
+}
+
+func runRetryTo(ctx context.Context, args []string, out io.Writer) error {
+	fs := flag.NewFlagSet("retry", flag.ContinueOnError)
+	vaultDir := fs.String("vault", "", "Vault directory")
+	project := fs.String("project", "", "Only retry failed hooks for this project slug")
+	limit := fs.Int("limit", 20, "Maximum number of queued sessions to replay")
+	dryRun := fs.Bool("dry-run", false, "List queued failed hooks without calling LLM")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *limit <= 0 {
+		*limit = 20
+	}
+
+	vault, err := openDefaultVault(*vaultDir)
+	if err != nil {
+		return err
+	}
+	defer vault.Close()
+
+	items, err := vault.ListFailedHooks(*project, *limit)
+	if err != nil {
+		return err
+	}
+	rep := retryReport{
+		Queued: len(items),
+		DryRun: *dryRun,
+	}
+	if *dryRun {
+		rep.Items = items
+		b, _ := json.MarshalIndent(rep, "", "  ")
+		_, err = fmt.Fprintln(out, string(b))
+		return err
+	}
+
+	ext := extract.NewExtractor(extract.ConfigFromEnv())
+	for _, item := range items {
+		if ctx.Err() != nil {
+			break
+		}
+		tPath := ingest.TranslateHostPath(item.TranscriptPath)
+		if tPath == "" {
+			_ = vault.ClearFailedHook(item.SessionKey)
+			rep.Pruned++
+			continue
+		}
+		if _, statErr := os.Stat(tPath); errors.Is(statErr, os.ErrNotExist) {
+			_ = vault.ClearFailedHook(item.SessionKey)
+			rep.Pruned++
+			continue
+		}
+		rec, parseErr := ingest.ParseTranscript(tPath)
+		if parseErr != nil {
+			_ = vault.RecordFailedHook(store.FailedHook{
+				SessionKey:     item.SessionKey,
+				Project:        item.Project,
+				TranscriptPath: tPath,
+				CWDHint:        item.CWDHint,
+				LastError:      "parse transcript: " + parseErr.Error(),
+			})
+			rep.Failed++
+			continue
+		}
+		if rec.CWD == "" && item.CWDHint != "" {
+			rec.CWD = item.CWDHint
+		}
+		if extract.ShouldPreSkip(rec) || rec.IsSubagent || ingest.IsScratchPath(rec.CWD) {
+			_ = vault.ClearFailedHook(item.SessionKey)
+			rep.Pruned++
+			continue
+		}
+		proj := item.Project
+		if rec.CWD != "" {
+			slug, _, skip := ingest.ResolveProject(rec.CWD)
+			if skip {
+				_ = vault.ClearFailedHook(item.SessionKey)
+				rep.Pruned++
+				continue
+			}
+			if slug != "" {
+				proj = store.SanitizeProjectSlug(slug)
+			}
+		}
+		if proj == "" {
+			proj = "personal"
+		}
+		sKey := fmt.Sprintf("%s:%s", rec.Source, rec.SessionID)
+		digest := hookDigest(proj, rec)
+
+		unlock, busy := tryLockSessionIngest(vault.Root(), sKey)
+		if busy || unlock == nil {
+			rep.SkippedBusy++
+			continue
+		}
+
+		already, aErr := vault.IsSessionIngested(sKey, digest)
+		if aErr == nil && already {
+			unlock()
+			_ = vault.ClearFailedHook(item.SessionKey)
+			if sKey != item.SessionKey {
+				_ = vault.ClearFailedHook(sKey)
+			}
+			rep.AlreadyIngested++
+			continue
+		}
+
+		llmStart := time.Now()
+		st, ingestErr := backfill.IngestSingleSessionAt(ctx, vault, ext, proj, tPath, rec, llmStart.UTC())
+		durMS := time.Since(llmStart).Milliseconds()
+		if ingestErr != nil {
+			unlock()
+			_ = vault.RecordFailedHook(store.FailedHook{
+				SessionKey:     item.SessionKey,
+				Project:        proj,
+				TranscriptPath: tPath,
+				CWDHint:        item.CWDHint,
+				LastError:      ingestErr.Error(),
+			})
+			appendHookLog(vault.Root(), fmt.Sprintf("retry_error session=%s project=%s err=%v", sKey, proj, ingestErr))
+			_ = telemetry.Append(vault.Root(), telemetry.Event{
+				Kind:       "hook",
+				Project:    proj,
+				SessionKey: sKey,
+				Action:     "error",
+				DurationMS: durMS,
+				Error:      ingestErr.Error(),
+			})
+			rep.Failed++
+			continue
+		}
+
+		totalMut := st.Created + st.Refined + st.Superseded
+		if markErr := vault.MarkSessionIngested(sKey, rec.Source, proj, tPath, digest, totalMut); markErr != nil {
+			unlock()
+			_ = vault.RecordFailedHook(store.FailedHook{
+				SessionKey:     item.SessionKey,
+				Project:        proj,
+				TranscriptPath: tPath,
+				CWDHint:        item.CWDHint,
+				LastError:      markErr.Error(),
+			})
+			rep.Failed++
+			continue
+		}
+		unlock()
+
+		_ = vault.ClearFailedHook(item.SessionKey)
+		if sKey != item.SessionKey {
+			_ = vault.ClearFailedHook(sKey)
+		}
+		action := "skipped"
+		if totalMut > 0 {
+			action = "saved"
+		}
+		appendHookLog(vault.Root(), fmt.Sprintf("retry_ok session=%s project=%s created=%d refined=%d superseded=%d dropped=%d", sKey, proj, st.Created, st.Refined, st.Superseded, st.QuotesDropped))
+		_ = telemetry.Append(vault.Root(), telemetry.Event{
+			Kind:          "hook",
+			Project:       proj,
+			SessionKey:    sKey,
+			Action:        action,
+			Created:       st.Created,
+			Refined:       st.Refined,
+			Superseded:    st.Superseded,
+			QuotesDropped: st.QuotesDropped,
+			DurationMS:    durMS,
+		})
+		rep.Succeeded++
+		rep.Created += st.Created
+		rep.Refined += st.Refined
+		rep.Superseded += st.Superseded
+	}
+
+	b, _ := json.MarshalIndent(rep, "", "  ")
+	_, err = fmt.Fprintln(out, string(b))
+	return err
 }
 
 func runIndex(args []string) error {
@@ -839,8 +1101,8 @@ func detectAgentsMDDriftAt(proj, canonRoot string, rules []store.Card) []ruleDri
 				Project:     proj,
 				CardID:      r.ID,
 				Title:       r.Title,
-				CardUpdated: cardTS.Format("2006-01-02"),
-				AgentsMtime: agentsMod.Format("2006-01-02"),
+				CardUpdated: cardTS.UTC().Format("2006-01-02 15:04Z"),
+				AgentsMtime: agentsMod.UTC().Format("2006-01-02 15:04Z"),
 			})
 		}
 	}
@@ -913,8 +1175,11 @@ func runReportTo(args []string, out io.Writer) error {
 		hr.TotalSessions, totalActive, totalSup, hr.SyncedDrift)
 
 	fmt.Fprintf(out, "[MCP 使用与命中率]\n")
-	fmt.Fprintf(out, "  握手注入：%d 次 | 检索：%d 次（命中 %d / 命中率 %.1f%%）| 读取：%d 次 | 写入：%d 次 | 平均耗时：%.1f ms\n",
-		sum.MCP.Handshakes, sum.MCP.Searches, sum.MCP.Hits, sum.MCP.HitRate*100, sum.MCP.Reads, sum.MCP.Writes, sum.MCP.AvgMS)
+	fmt.Fprintf(out, "  握手注入：%d 次（带路标 %d / %.1f%%）| 检索：%d 次（命中 %d / 命中率 %.1f%%）| 读取：%d 次（成功 %d / %.1f%%）| 写入：%d 次 | 平均耗时：%.1f ms\n",
+		sum.MCP.Handshakes, sum.MCP.HandshakeHits, sum.MCP.HandshakeRate*100,
+		sum.MCP.Searches, sum.MCP.Hits, sum.MCP.HitRate*100,
+		sum.MCP.Reads, sum.MCP.ReadHits, sum.MCP.ReadRate*100,
+		sum.MCP.Writes, sum.MCP.AvgMS)
 	if len(sum.TopReadCards) > 0 {
 		var parts []string
 		for _, c := range sum.TopReadCards {
@@ -952,6 +1217,11 @@ func runReportTo(args []string, out io.Writer) error {
 	}
 
 	fmt.Fprintf(out, "[健康体检与告警]\n")
+	if hr.FailedHooks == 0 {
+		fmt.Fprintf(out, "  - 待重放失败会话：无\n")
+	} else {
+		fmt.Fprintf(out, "  - 待重放失败会话：%d 条（运行 qmemory retry 补跑）\n", hr.FailedHooks)
+	}
 	if len(sum.RecentErrors) == 0 {
 		fmt.Fprintf(out, "  - 近期报错：无\n")
 	} else {
@@ -987,10 +1257,11 @@ func runReportTo(args []string, out io.Writer) error {
 }
 
 func printUsage() {
-	fmt.Fprintln(os.Stderr, `qmemory v0.2 - Local-first Markdown + SQLite FTS5 Knowledge Base
+	fmt.Fprintln(os.Stderr, `qmemory v0.3 - Local-first Markdown + SQLite FTS5 Knowledge Base
 
 Commands:
   qmemory backfill [--project <slug>] [--limit <n>] [--file <jsonl>] [--dry-run]
+  qmemory retry    [--project <slug>] [--limit <n>] [--dry-run] [--vault <dir>]
   qmemory mcp      [--cwd <dir>] [--vault <dir>]
   qmemory hook     [--async] [--debounce 90s] [--file <jsonl>] [--cwd <dir>] [--vault <dir>]
   qmemory index    [--cwd <dir>] [--vault <dir>]

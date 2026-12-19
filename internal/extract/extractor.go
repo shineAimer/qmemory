@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"syscall"
 	"time"
 	"unicode"
 
@@ -21,9 +22,9 @@ import (
 
 // Config controls the LLM extraction backend (supports Anthropic Messages API & OpenAI Chat Completions).
 type Config struct {
-	Protocol   string // "anthropic" or "openai"
-	BaseURL    string
-	APIKey     string
+	Protocol     string // "anthropic" or "openai"
+	BaseURL      string
+	APIKey       string
 	Model        string
 	MergeModel   string
 	Timeout      time.Duration
@@ -167,14 +168,22 @@ func (e *Extractor) Extract(ctx context.Context, project string, rec *ingest.Ses
 		model = e.cfg.Model
 	}
 
-	rawResp, err := e.callLLM(ctx, model, systemPrompt, prompt)
-	if err != nil {
-		return nil, err
-	}
-
-	parsed, err := parseExtractionJSON(rawResp)
-	if err != nil {
-		return nil, fmt.Errorf("parse extraction json: %w (raw=%s)", err, truncateStr(rawResp, 240))
+	var parsed *ExtractionResult
+	for attempt := 0; ; attempt++ {
+		raw, err := e.callLLM(ctx, model, systemPrompt, prompt)
+		if err != nil {
+			return nil, err
+		}
+		parsed, err = parseExtractionJSON(raw)
+		if err == nil {
+			break
+		}
+		if attempt == 1 {
+			return nil, fmt.Errorf("parse extraction json: %w", err)
+		}
+		if err := e.waitRetry(ctx); err != nil {
+			return nil, err
+		}
 	}
 
 	parsed.Brief, _ = ingest.Redact(strings.TrimSpace(parsed.Brief))
@@ -395,23 +404,35 @@ func truncateRunesClean(s string, max int) string {
 	return string(r[:head]) + " … " + string(r[len(r)-tail:])
 }
 
-func isTransientNetErr(err error) bool {
-	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		return false
-	}
-	var netErr net.Error
-	return errors.As(err, &netErr)
+type httpStatusError struct {
+	protocol string
+	status   int
+	detail   string
 }
 
-func (e *Extractor) callLLM(ctx context.Context, model, sysPrompt, userPrompt string) (string, error) {
-	do := e.callOpenAI
-	if e.cfg.Protocol == "anthropic" {
-		do = e.callAnthropic
+func (e *httpStatusError) Error() string {
+	return fmt.Sprintf("%s status %d: %s", e.protocol, e.status, e.detail)
+}
+
+func retryable(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) {
+		return false
 	}
-	res, err := do(ctx, model, sysPrompt, userPrompt)
-	if err == nil || !isTransientNetErr(err) {
-		return res, err
+	var status *httpStatusError
+	if errors.As(err, &status) {
+		return status.status == http.StatusTooManyRequests || (status.status >= 500 && status.status < 600)
 	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.ECONNREFUSED) ||
+		errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.ENETUNREACH) || errors.Is(err, syscall.EHOSTUNREACH) {
+		return true
+	}
+	// http.Client wraps even permanent errors in *url.Error, itself a net.Error.
+	var netErr net.Error
+	return errors.As(err, &netErr) && (netErr.Timeout() || netErr.Temporary())
+}
+
+func (e *Extractor) waitRetry(ctx context.Context) error {
 	backoff := e.cfg.RetryBackoff
 	if backoff <= 0 {
 		backoff = 2 * time.Second
@@ -420,10 +441,41 @@ func (e *Extractor) callLLM(ctx context.Context, model, sysPrompt, userPrompt st
 	defer timer.Stop()
 	select {
 	case <-ctx.Done():
-		return "", err
+		return ctx.Err()
 	case <-timer.C:
+		return nil
 	}
-	return do(ctx, model, sysPrompt, userPrompt)
+}
+
+func (e *Extractor) callLLM(ctx context.Context, model, sysPrompt, userPrompt string) (string, error) {
+	do := e.callOpenAI
+	if e.cfg.Protocol == "anthropic" {
+		do = e.callAnthropic
+	}
+	sysPrompt, _ = ingest.Redact(sysPrompt)
+	userPrompt, _ = ingest.Redact(userPrompt)
+	for attempt := 0; ; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		res, err := do(ctx, model, sysPrompt, userPrompt)
+		if attempt == 2 || !retryable(err) {
+			return res, err
+		}
+		if err := e.waitRetry(ctx); err != nil {
+			return "", err
+		}
+	}
+}
+
+func readLLMResponse(resp *http.Response, protocol string) ([]byte, error) {
+	defer resp.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if resp.StatusCode >= 300 {
+		detail, _ := ingest.Redact(string(data))
+		return nil, &httpStatusError{protocol, resp.StatusCode, truncateStr(detail, 300)}
+	}
+	return data, err
 }
 
 func (e *Extractor) callAnthropic(ctx context.Context, model, sysPrompt, userPrompt string) (string, error) {
@@ -457,13 +509,9 @@ func (e *Extractor) callAnthropic(ctx context.Context, model, sysPrompt, userPro
 	if err != nil {
 		return "", fmt.Errorf("anthropic request failed: %w", err)
 	}
-	defer resp.Body.Close()
-	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	respBytes, err := readLLMResponse(resp, "anthropic")
 	if err != nil {
 		return "", err
-	}
-	if resp.StatusCode >= 300 {
-		return "", fmt.Errorf("anthropic status %d: %s", resp.StatusCode, truncateStr(string(respBytes), 300))
 	}
 
 	var parsed struct {
@@ -518,13 +566,9 @@ func (e *Extractor) callOpenAI(ctx context.Context, model, sysPrompt, userPrompt
 	if err != nil {
 		return "", fmt.Errorf("openai request failed: %w", err)
 	}
-	defer resp.Body.Close()
-	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	respBytes, err := readLLMResponse(resp, "openai")
 	if err != nil {
 		return "", err
-	}
-	if resp.StatusCode >= 300 {
-		return "", fmt.Errorf("openai status %d: %s", resp.StatusCode, truncateStr(string(respBytes), 300))
 	}
 
 	var parsed struct {
@@ -544,28 +588,69 @@ func (e *Extractor) callOpenAI(ctx context.Context, model, sysPrompt, userPrompt
 }
 
 func parseExtractionJSON(raw string) (*ExtractionResult, error) {
-	s := strings.TrimSpace(raw)
-	// Strip optional ```json ... ``` fences if model emitted them despite instructions
-	if strings.HasPrefix(s, "```") {
-		if nl := strings.IndexByte(s, '\n'); nl >= 0 {
-			s = s[nl+1:]
+	// Ignore prose and Markdown fences outside balanced objects. Only repair
+	// unescaped control bytes in strings and trailing commas after values.
+	var obj []byte
+	var quoted, escaped bool
+	depth := 0
+	lastErr := errors.New("no complete extraction object")
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if depth == 0 && c != '{' {
+			continue
 		}
-		if endFence := strings.LastIndex(s, "```"); endFence >= 0 {
-			s = s[:endFence]
+		if quoted {
+			switch {
+			case escaped:
+				escaped = false
+			case c == '\\':
+				escaped = true
+			case c == '"':
+				quoted = false
+			case c < 0x20:
+				obj = fmt.Appendf(obj, "\\u%04x", c)
+				continue
+			}
+		} else {
+			if c < 0x20 {
+				// Use whitespace so separate tokens cannot be joined by a repair.
+				c = ' '
+			}
+			switch c {
+			case '"':
+				quoted = true
+			case '{':
+				depth++
+			case '}', ']':
+				if c == '}' {
+					depth--
+				}
+				trimmed := bytes.TrimRight(obj, " \r\n\t")
+				if len(trimmed) > 0 && trimmed[len(trimmed)-1] == ',' {
+					prev := bytes.TrimRight(trimmed[:len(trimmed)-1], " \r\n\t")
+					if len(prev) > 0 && strings.IndexByte("[{,", prev[len(prev)-1]) < 0 {
+						obj = prev
+					}
+				}
+			}
 		}
-		s = strings.TrimSpace(s)
+		obj = append(obj, c)
+		if depth != 0 {
+			continue
+		}
+		var res ExtractionResult
+		if err := json.Unmarshal(obj, &res); err != nil {
+			lastErr = err
+		} else {
+			res.Action = strings.ToLower(strings.TrimSpace(res.Action))
+			if res.Action == "skip" || res.Action == "save" {
+				return &res, nil
+			}
+			lastErr = errors.New("expected extraction action skip or save")
+		}
+		obj = obj[:0]
 	}
-	// Locate outermost JSON object
-	start := strings.IndexByte(s, '{')
-	end := strings.LastIndexByte(s, '}')
-	if start >= 0 && end > start {
-		s = s[start : end+1]
-	}
-	var res ExtractionResult
-	if err := json.Unmarshal([]byte(s), &res); err != nil {
-		return nil, err
-	}
-	return &res, nil
+	return nil, lastErr
 }
 
 func truncateStr(s string, max int) string {

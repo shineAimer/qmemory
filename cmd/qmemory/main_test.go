@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"qmemory/internal/backfill"
 	"qmemory/internal/ingest"
 	"qmemory/internal/store"
 	"qmemory/internal/telemetry"
@@ -258,8 +261,8 @@ func TestRunReportJSONAndAgentsDrift(t *testing.T) {
 		t.Fatalf("expected 1 stale discussed card, got %d", len(parsed.Health.StaleDiscussed))
 	}
 	drift := detectAgentsMDDriftAt("acme-app", projDir, parsed.Health.ActiveRules)
-	if len(drift) != 1 || drift[0].Title != "旧版原型流程红线" {
-		t.Fatalf("expected 1 AGENTS.md drift item, got %+v", drift)
+	if len(drift) != 1 || drift[0].Title != "旧版原型流程红线" || !strings.HasSuffix(drift[0].CardUpdated, "Z") || !strings.HasSuffix(drift[0].AgentsMtime, "Z") {
+		t.Fatalf("expected 1 AGENTS.md drift item with UTC minute precision, got %+v", drift)
 	}
 
 	var textBuf bytes.Buffer
@@ -298,5 +301,100 @@ func TestRunHookSkipsScratchSessions(t *testing.T) {
 	}
 	if _, err := os.Stat(vaultDir); !os.IsNotExist(err) {
 		t.Fatalf("expected scratch hook skip to never create or touch vault, stat err=%v", err)
+	}
+}
+
+func TestHookDigestMatchesBackfillSessionDigest(t *testing.T) {
+	rec := &ingest.SessionRecord{
+		Source:    "codex",
+		SessionID: "sess-idempotent",
+		Turns: []ingest.Turn{
+			{UserText: "  确认支付规则  ", FinalAnswer: "  储值卡必须先核销后退款  "},
+		},
+	}
+	if got, want := hookDigest("acme-app", rec), backfill.SessionDigest("acme-app", rec); got != want {
+		t.Fatalf("hookDigest=%q != backfill.SessionDigest=%q", got, want)
+	}
+}
+
+func TestHookFailurePersistsAndRetryReplays(t *testing.T) {
+	base := t.TempDir()
+	vaultDir := filepath.Join(base, "vault")
+	// Include a directory segment resembling a vendor key prefix ("sk-toolkit")
+	// to ensure local transcript paths are preserved verbatim for replay.
+	skDir := filepath.Join(base, "sk-toolkit")
+	if err := os.MkdirAll(skDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	transcriptPath := filepath.Join(skDir, "rollout-retry.jsonl")
+	lines := strings.Join([]string{
+		`{"type":"session_meta","payload":{"id":"sess-retry-1","cwd":"/workspace/acme-app","timestamp":"2026-12-18T10:00:00Z"}}`,
+		`{"type":"event_msg","payload":{"type":"user_message","message":"规则拍板：后续网关超时必须落失败队列，不能直接丢弃会话。"}}`,
+		`{"type":"event_msg","payload":{"type":"agent_message","message":"已确认：后续网关超时必须落失败队列，并支持 qmemory retry 补跑。"}}`,
+	}, "\n")
+	if err := os.WriteFile(transcriptPath, []byte(lines), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Step 1: Hook fails against a rejecting local gateway (400 is non-retryable, fails immediately) and records failed_hooks
+	failSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "bad gateway payload", http.StatusBadRequest)
+	}))
+	defer failSrv.Close()
+
+	t.Setenv("QMEMORY_LLM_PROTOCOL", "openai")
+	t.Setenv("QMEMORY_LLM_BASE_URL", failSrv.URL)
+	t.Setenv("QMEMORY_LLM_API_KEY", "test-key")
+	isWorker, hookErr := runHook(context.Background(), []string{"--worker", "--debounce", "0s", "--vault", vaultDir, "--file", transcriptPath})
+	if !isWorker || hookErr == nil {
+		t.Fatalf("expected hook worker error on unreachable gateway, got isWorker=%t err=%v", isWorker, hookErr)
+	}
+
+	// Verify dry-run shows 1 queued failed hook
+	var dryBuf bytes.Buffer
+	if err := runRetryTo(context.Background(), []string{"--vault", vaultDir, "--dry-run"}, &dryBuf); err != nil {
+		t.Fatalf("runRetry --dry-run: %v", err)
+	}
+	var dryRep retryReport
+	if err := json.Unmarshal(dryBuf.Bytes(), &dryRep); err != nil {
+		t.Fatalf("unmarshal dry-run report: %v", err)
+	}
+	if dryRep.Queued != 1 || len(dryRep.Items) != 1 || dryRep.Items[0].Project != "acme-app" {
+		t.Fatalf("unexpected dry-run report: %+v", dryRep)
+	}
+
+	// Step 2: Bring up mock OpenAI server and replay via qmemory retry
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"{\"action\":\"save\",\"brief\":\"确认网关超时落失败队列规则\",\"items\":[{\"mode\":\"create\",\"scope\":\"project\",\"type\":\"rule\",\"maturity\":\"confirmed\",\"topic_key\":\"hook/retry-queue\",\"title\":\"网关超时须落失败队列\",\"conclusion\":\"网关超时不能直接丢弃会话\",\"reason\":\"防止本地网关重启漏掉知识沉淀\",\"excluded\":\"\",\"quote\":\"后续网关超时必须落失败队列\",\"tags\":[\"hook\",\"retry\"]}]}"}}]}`))
+	}))
+	defer srv.Close()
+	t.Setenv("QMEMORY_LLM_BASE_URL", srv.URL)
+
+	var retryBuf bytes.Buffer
+	if err := runRetryTo(context.Background(), []string{"--vault", vaultDir, "--project", "acme-app"}, &retryBuf); err != nil {
+		t.Fatalf("runRetry: %v", err)
+	}
+	var rep retryReport
+	if err := json.Unmarshal(retryBuf.Bytes(), &rep); err != nil {
+		t.Fatalf("unmarshal retry report: %v\n%s", err, retryBuf.String())
+	}
+	if rep.Queued != 1 || rep.Succeeded != 1 || rep.Failed != 0 || rep.Created != 1 {
+		t.Fatalf("unexpected retry report: %+v", rep)
+	}
+
+	// Step 3: Failed queue must now be empty and session marked ingested
+	v, err := store.OpenVault(vaultDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	cnt, err := v.CountFailedHooks()
+	if err != nil || cnt != 0 {
+		t.Fatalf("expected 0 remaining failed hooks, got cnt=%d err=%v", cnt, err)
+	}
+	cards, err := v.ActiveCards("acme-app")
+	if err != nil || len(cards) != 1 || cards[0].TopicKey != "hook/retry-queue" {
+		t.Fatalf("expected 1 persisted card after retry, got %+v err=%v", cards, err)
 	}
 }

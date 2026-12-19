@@ -238,6 +238,16 @@ CREATE TABLE IF NOT EXISTS ingested_sessions (
 	cards_created INTEGER NOT NULL DEFAULT 0,
 	processed_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS failed_hooks (
+	session_key TEXT PRIMARY KEY,
+	project TEXT NOT NULL,
+	transcript_path TEXT NOT NULL,
+	cwd_hint TEXT NOT NULL DEFAULT '',
+	last_error TEXT NOT NULL,
+	attempts INTEGER NOT NULL DEFAULT 1,
+	updated_at TEXT NOT NULL
+);
 `
 	if _, err := v.db.Exec(schema); err != nil {
 		return fmt.Errorf("init sqlite schema (ensure built with -tags sqlite_fts5): %w", err)
@@ -315,8 +325,17 @@ func (v *Vault) syncLocked() (int, error) {
 
 func (v *Vault) syncNoFlock() (int, error) {
 	var found []diskCardMeta
+	touchedProjects := make(map[string]bool)
 
 	collectProject := func(project, baseDir string) error {
+		// A previous sync may have committed SQLite before writing the snapshot.
+		st, err := os.Lstat(filepath.Join(baseDir, "INDEX.md"))
+		if err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		if err != nil || !st.Mode().IsRegular() {
+			touchedProjects[project] = true
+		}
 		for _, sub := range []struct {
 			name string
 			arch bool
@@ -419,7 +438,6 @@ func (v *Vault) syncNoFlock() (int, error) {
 
 	seenRel := make(map[string]bool, len(found))
 	liveIDs := make(map[string]bool, len(found))
-	touchedProjects := make(map[string]bool)
 	changed := 0
 
 	for _, f := range found {
@@ -482,10 +500,13 @@ func (v *Vault) syncNoFlock() (int, error) {
 		return 0, err
 	}
 
+	var firstErr error
 	for proj := range touchedProjects {
-		_ = v.writeProjectIndexLocked(proj)
+		if err := v.writeProjectIndexLocked(proj); err != nil && firstErr == nil {
+			firstErr = fmt.Errorf("write INDEX.md for %s: %w", proj, err)
+		}
 	}
-	return changed, nil
+	return changed, firstErr
 }
 
 func deleteCardByIDTx(tx *sql.Tx, cardID string) error {
@@ -857,12 +878,12 @@ func (v *Vault) writeProjectIndexLocked(project string) error {
 	}
 	indexPath := filepath.Join(baseDir, "INDEX.md")
 
-	var b strings.Builder
-	b.WriteString(fmt.Sprintf("# %s 知识索引 (自动维护，调用 memory_read 查看完整依据)\n\n", project))
+	const budget = 1450
+	name, _ := ingest.Redact(project)
+	header := fmt.Sprintf("# %s 知识索引 (自动维护，调用 memory_read 查看完整依据)\n\n", truncateRunes(name, 255))
 
-	// Section 1: Hard redlines (up to 6 top correction / rule cards)
-	var redlines []Card
-	var others []Card
+	// Preserve the existing newest-first order within each section.
+	var redlines, others []Card
 	for _, c := range cards {
 		if (c.Type == TypeCorrection || c.Type == TypeRule) && len(redlines) < 6 {
 			redlines = append(redlines, c)
@@ -870,47 +891,62 @@ func (v *Vault) writeProjectIndexLocked(project string) error {
 			others = append(others, c)
 		}
 	}
-
-	if len(redlines) > 0 {
-		b.WriteString("## 核心红线与纠正\n")
-		for _, r := range redlines {
-			b.WriteString(fmt.Sprintf("- [%s] %s：%s\n", r.ID, truncateRunes(r.Title, 28), truncateRunes(r.Conclusion, 55)))
-		}
-		b.WriteString("\n")
-	}
-
-	// Section 2: Active card directory landmarks (capped to keep total file < ~1500 chars / <500 tokens)
-	b.WriteString("## 活跃知识卡路标\n")
-	if len(cards) == 0 {
-		b.WriteString("- (暂无已提炼卡片)\n")
-	} else {
-		shown := 0
-		all := append(others, redlines...)
-		// Sort by updated_at desc
-		sort.SliceStable(all, func(i, j int) bool {
-			return all[i].UpdatedAt > all[j].UpdatedAt
-		})
-		// Show non-redline cards first, cap total file size (including redlines!) at 1450 runes (<500 tokens)
-		for _, c := range others {
-			line := fmt.Sprintf("- [%s] (%s/%s) %s\n", c.ID, c.Type, c.Maturity, truncateRunes(c.Title, 42))
-			if len([]rune(b.String()))+len([]rune(line)) > 1450 {
-				hidden := others[shown:]
-				if topics := summarizeCollapsedTopics(hidden, 8); topics != "" {
-					b.WriteString(fmt.Sprintf("- …其余 %d 张卡覆盖主题：%s（涉及以上模块先调 `memory_search`）\n", len(hidden), topics))
-				} else {
-					b.WriteString(fmt.Sprintf("- …其余 %d 张卡请通过 `memory_search` 按关键词检索\n", len(hidden)))
-				}
-				break
+	ordered := append(redlines, others...)
+	var lines []string
+	used := utf8.RuneCountInString(header)
+	for i, c := range ordered {
+		title, _ := ingest.Redact(c.Title)
+		var line string
+		if i < len(redlines) {
+			if i == 0 {
+				line = "## 核心红线与纠正\n"
 			}
-			b.WriteString(line)
-			shown++
+			summary, _ := ingest.Redact(c.Conclusion)
+			line += fmt.Sprintf("- [%s] %s：%s\n", c.ID, truncateRunes(title, 28), truncateRunes(summary, 55))
+		} else {
+			if i == len(redlines) {
+				line = "## 活跃知识卡路标\n"
+			}
+			line += fmt.Sprintf("- [%s] (%s/%s) %s\n", c.ID, c.Type, c.Maturity, truncateRunes(title, 42))
 		}
-		if shown == 0 && len(redlines) > 0 {
-			b.WriteString("- 详见上方核心红线；更多历史通过 `memory_search` 检索\n")
+		line, _ = ingest.Redact(line)
+		size := utf8.RuneCountInString(line)
+		if used+size > budget {
+			break
+		}
+		lines = append(lines, line)
+		used += size
+	}
+
+	var footer string
+	switch {
+	case len(cards) == 0:
+		footer = "## 活跃知识卡路标\n- (暂无已提炼卡片)\n"
+	case len(others) == 0 && len(lines) == len(cards):
+		footer = "\n## 活跃知识卡路标\n- 详见上方核心红线；更多历史通过 `memory_search` 检索\n"
+		if used+utf8.RuneCountInString(footer) > budget {
+			footer = ""
 		}
 	}
 
-	return writeFileAtomic(indexPath, []byte(b.String()), 0o600)
+	// Make room for the entire footer. Each displaced card also belongs in
+	// its topic counts, including redlines with unusually long manual IDs.
+	for len(lines) < len(ordered) {
+		hidden := ordered[len(lines):]
+		footer = fmt.Sprintf("- …其余 %d 张卡请通过 `memory_search` 按关键词检索\n", len(hidden))
+		if topics := summarizeCollapsedTopics(hidden, 8); topics != "" {
+			footer = fmt.Sprintf("- …其余 %d 张卡覆盖主题：%s（涉及以上模块先调 `memory_search`）\n", len(hidden), topics)
+		}
+		footer, _ = ingest.Redact(footer)
+		if used+utf8.RuneCountInString(footer) <= budget {
+			break
+		}
+		last := len(lines) - 1
+		used -= utf8.RuneCountInString(lines[last])
+		lines = lines[:last]
+	}
+
+	return writeFileAtomic(indexPath, []byte(header+strings.Join(lines, "")+footer), 0o600)
 }
 
 func summarizeCollapsedTopics(hidden []Card, maxTopics int) string {
@@ -1374,6 +1410,102 @@ func (v *Vault) LastSessionProcessedAt(sessionKey string) (time.Time, bool) {
 	return parsed, true
 }
 
+// FailedHook records the latest failed extraction for a session.
+type FailedHook struct {
+	SessionKey     string `json:"session_key"`
+	Project        string `json:"project"`
+	TranscriptPath string `json:"transcript_path"`
+	CWDHint        string `json:"cwd_hint"`
+	LastError      string `json:"last_error"`
+	Attempts       int    `json:"attempts"`
+	UpdatedAt      string `json:"updated_at"`
+}
+
+// RecordFailedHook increments the counter atomically across vault handles.
+// Local filesystem paths (TranscriptPath/CWDHint) are preserved verbatim like
+// ingested_sessions.file_path so `qmemory retry` can reopen them even when a
+// workspace folder name resembles a key prefix (e.g. "sk-toolkit").
+func (v *Vault) RecordFailedHook(fh FailedHook) error {
+	fh.SessionKey, _ = ingest.Redact(fh.SessionKey)
+	fh.Project, _ = ingest.Redact(fh.Project)
+	fh.TranscriptPath = strings.TrimSpace(fh.TranscriptPath)
+	fh.CWDHint = strings.TrimSpace(fh.CWDHint)
+	fh.LastError, _ = ingest.Redact(fh.LastError)
+
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if err := v.lockProcess(); err != nil {
+		return err
+	}
+	defer v.unlockProcess()
+	// Fixed-width UTC fractions preserve chronological order in SQLite TEXT.
+	_, err := v.db.Exec(`
+INSERT INTO failed_hooks (session_key, project, transcript_path, cwd_hint, last_error, updated_at)
+VALUES (?, ?, ?, ?, ?, ?)
+ON CONFLICT(session_key) DO UPDATE SET
+	project = excluded.project,
+	transcript_path = excluded.transcript_path,
+	cwd_hint = excluded.cwd_hint,
+	last_error = excluded.last_error,
+	attempts = failed_hooks.attempts + 1,
+	updated_at = excluded.updated_at`,
+		fh.SessionKey, fh.Project, fh.TranscriptPath, fh.CWDHint, fh.LastError,
+		time.Now().UTC().Format("2006-01-02T15:04:05.000000000Z"))
+	return err
+}
+
+// ListFailedHooks returns newest failures first. An empty project selects all
+// projects, and a nonpositive limit returns all matching sessions.
+func (v *Vault) ListFailedHooks(project string, limit int) ([]FailedHook, error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	project, _ = ingest.Redact(project)
+	if limit <= 0 {
+		limit = -1
+	}
+	rows, err := v.db.Query(`
+SELECT session_key, project, transcript_path, cwd_hint, last_error, attempts, updated_at
+FROM failed_hooks WHERE ? = '' OR project = ?
+ORDER BY updated_at DESC, session_key ASC LIMIT ?`, project, project, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	hooks := []FailedHook{}
+	for rows.Next() {
+		var fh FailedHook
+		if err := rows.Scan(&fh.SessionKey, &fh.Project, &fh.TranscriptPath, &fh.CWDHint, &fh.LastError, &fh.Attempts, &fh.UpdatedAt); err != nil {
+			return nil, err
+		}
+		hooks = append(hooks, fh)
+	}
+	return hooks, rows.Err()
+}
+
+func (v *Vault) ClearFailedHook(sessionKey string) error {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if err := v.lockProcess(); err != nil {
+		return err
+	}
+	defer v.unlockProcess()
+	sessionKey, _ = ingest.Redact(sessionKey)
+	_, err := v.db.Exec(`DELETE FROM failed_hooks WHERE session_key = ?`, sessionKey)
+	return err
+}
+
+func (v *Vault) CountFailedHooks() (int, error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return v.countFailedHooksLocked()
+}
+
+func (v *Vault) countFailedHooksLocked() (int, error) {
+	var n int
+	err := v.db.QueryRow(`SELECT COUNT(*) FROM failed_hooks`).Scan(&n)
+	return n, err
+}
+
 // HealthReport summarizes vault hygiene findings for `qmemory report`.
 type HealthReport struct {
 	SyncedDrift     int           `json:"synced_drift"`
@@ -1382,6 +1514,7 @@ type HealthReport struct {
 	ActiveRules     []Card        `json:"active_rules,omitempty"`
 	Projects        []ProjectStat `json:"projects,omitempty"`
 	TotalSessions   int           `json:"total_sessions"`
+	FailedHooks     int           `json:"failed_hooks"`
 }
 
 // HealthCheck syncs Markdown files and detects stale discussed cards, duplicate active titles, and active rules.
@@ -1400,6 +1533,10 @@ func (v *Vault) HealthCheck(staleDiscussedDays int, now time.Time) (*HealthRepor
 	}
 
 	rep := &HealthReport{SyncedDrift: drift}
+	rep.FailedHooks, err = v.countFailedHooksLocked()
+	if err != nil {
+		return nil, err
+	}
 
 	pRows, err := v.db.Query(`
 SELECT project,

@@ -73,12 +73,16 @@ qmemory sync --rebuild
 qmemory search --cwd /workspace/acme-app "支付规则"
 qmemory read --cwd /workspace/acme-app --history <CARD_ID>
 
-# 5. 查看知识库全局统计与近 7 天使用效果/健康体检报告
+# 5. 重放因网关超时或模型异常暂存的失败 Hook 会话
+qmemory retry --dry-run
+qmemory retry --project acme-app --limit 20
+
+# 6. 查看知识库全局统计与近 7 天使用效果/健康体检报告
 qmemory status
 qmemory report --days 7
 qmemory report --days 7 --cwd /workspace/acme-app --json
 
-# 6. 启动按 CWD 硬隔离的 stdio MCP 服务
+# 7. 启动按 CWD 硬隔离的 stdio MCP 服务
 qmemory mcp
 ```
 

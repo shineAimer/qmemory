@@ -238,3 +238,14 @@ func TestIngestSingleSessionAtUsesLiveEventTimestamp(t *testing.T) {
 		t.Fatalf("expected live card stamped with 2026-12-18, got id=%s updated_at=%s", cards[0].ID, cards[0].UpdatedAt)
 	}
 }
+
+func TestSessionDigestCompatibility(t *testing.T) {
+	rec := &ingest.SessionRecord{Turns: []ingest.Turn{
+		{UserText: " 第一轮 ", FinalAnswer: "确认\n"},
+		{UserText: "second", FinalAnswer: "OK", TouchedFiles: []string{"ignored"}},
+	}}
+	const legacy = "606ee50fab211805200a6bffee2da63bfb93721a65b7f27e803a713fdd2b2137"
+	if got := SessionDigest("demo", rec); got != legacy {
+		t.Fatalf("digest incompatible with legacy ledger: %s", got)
+	}
+}

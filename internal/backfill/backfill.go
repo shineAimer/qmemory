@@ -202,7 +202,7 @@ func Run(ctx context.Context, vault *store.Vault, ext *extract.Extractor, opts O
 		}
 
 		// Compute content hash over redacted turns for deduplication across parent/child or archived copies
-		h := hashSessionTurns(project, rec)
+		h := SessionDigest(project, rec)
 		if seenContentHash[h] {
 			rep.SkippedDuplicate++
 			continue
@@ -375,7 +375,8 @@ func IngestSingleSessionAt(ctx context.Context, vault *store.Vault, ext *extract
 	return stats, nil
 }
 
-func hashSessionTurns(project string, rec *ingest.SessionRecord) string {
+// SessionDigest preserves the content hash used by the ingested_sessions ledger.
+func SessionDigest(project string, rec *ingest.SessionRecord) string {
 	h := sha256.New()
 	_, _ = io.WriteString(h, project+"\n")
 	for _, t := range rec.Turns {

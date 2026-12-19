@@ -3,6 +3,7 @@ package extract
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -170,5 +171,113 @@ func TestCallLLMTransientNetRetryAndNoRetryOnHTTP4xx(t *testing.T) {
 	}
 	if _, err := ext.callLLM(context.Background(), "m", "sys", "usr"); err == nil || badAttempts.Load() != 1 {
 		t.Fatalf("expected HTTP 400 not to retry, got attempts=%d err=%v", badAttempts.Load(), err)
+	}
+}
+
+func TestParseExtractionJSONRecovery(t *testing.T) {
+	for _, tc := range []struct{ raw, action, brief string }{
+		{"{\x00\"action\":\"skip\"}", "skip", ""},
+		{"说明 {unrelated} \n```json\n" + `{"action":"SaVe","brief":"} \" {,]","items":[{"tags":["x",],},], }` + "\n```\n{tail}", "save", `} " {,]`},
+		{"{\"action\":\"SKIP\",\"brief\":\"前\n中\t\x00后\"}", "skip", "前\n中\t\x00后"},
+		{`{"action":"skip","brief":"\\","items":[]}`, "skip", `\`},
+	} {
+		got, err := parseExtractionJSON(tc.raw)
+		if err != nil || got.Action != tc.action || got.Brief != tc.brief {
+			t.Errorf("parse %q: got %+v err=%v", tc.raw, got, err)
+		}
+	}
+	for _, bad := range []string{`{}`, `{"action":"delete"}`, `{"items":[{"action":"save"}]}`, `{"action":"skip"`, `{"action":"save","items":[,]}`, `{"action":"skip","brief":"\x"}`} {
+		if got, err := parseExtractionJSON(bad); err == nil {
+			t.Errorf("unexpectedly accepted %q: %+v", bad, got)
+		}
+	}
+}
+
+func TestCallLLMRetryClassification(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		err    error
+		want   int
+	}{
+		{"rate limit", 429, nil, 3}, {"server", 503, nil, 3}, {"client", 403, nil, 1},
+		{"deadline", 0, context.DeadlineExceeded, 3}, {"eof", 0, io.EOF, 3},
+		{"truncated", 0, io.ErrUnexpectedEOF, 3}, {"timeout", 0, fakeTimeoutErr{}, 3},
+		{"cancel", 0, context.Canceled, 1}, {"permanent", 0, errors.New("invalid configuration"), 1},
+	} {
+		for _, protocol := range []string{"openai", "anthropic"} {
+			t.Run(protocol+"/"+tc.name, func(t *testing.T) {
+				ext := NewExtractor(Config{Protocol: protocol, BaseURL: "http://localhost", RetryBackoff: time.Millisecond})
+				attempts := 0
+				ext.client.Transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
+					attempts++
+					if tc.err != nil {
+						return nil, tc.err
+					}
+					return &http.Response{StatusCode: tc.status, Body: io.NopCloser(strings.NewReader("error"))}, nil
+				})
+				_, err := ext.callLLM(context.Background(), "m", "sys", "user")
+				if err == nil || attempts != tc.want {
+					t.Fatalf("attempts=%d want %d err=%v", attempts, tc.want, err)
+				}
+			})
+		}
+	}
+}
+
+func TestExtractParseRetry(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		recover, cancel bool
+	}{
+		{"success", true, false}, {"exhausted", false, false}, {"cancel", false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			ext := NewExtractor(Config{BaseURL: "http://localhost", RetryBackoff: time.Millisecond})
+			calls := 0
+			ext.client.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				calls++
+				data, err := io.ReadAll(req.Body)
+				if err != nil || strings.Contains(string(data), "sk-secretproject") {
+					t.Errorf("prompt redaction failed: %v", err)
+				}
+				content := `{"action":"invalid"}`
+				if calls == 2 && tc.recover {
+					content = `{"action":"SKIP","brief":"done"}`
+				}
+				if tc.cancel {
+					cancel()
+				}
+				body, _ := json.Marshal(map[string]any{"choices": []any{map[string]any{"message": map[string]string{"content": content}}}})
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(string(body)))}, nil
+			})
+			got, err := ext.Extract(ctx, "sk-secretproject", &ingest.SessionRecord{Turns: []ingest.Turn{{UserText: "请记录这次已经确认的调整方案"}}}, nil)
+			if tc.cancel {
+				if !errors.Is(err, context.Canceled) || calls != 1 {
+					t.Fatalf("calls=%d err=%v", calls, err)
+				}
+				return
+			}
+			if calls != 2 || (err == nil) != tc.recover || (err == nil && got.Brief != "done") {
+				t.Fatalf("calls=%d got=%+v err=%v", calls, got, err)
+			}
+		})
+	}
+}
+
+func TestCallLLMBackoffDeadline(t *testing.T) {
+	ext := NewExtractor(Config{BaseURL: "http://localhost", RetryBackoff: time.Second})
+	calls := 0
+	ext.client.Transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
+		calls++
+		return nil, io.EOF
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	_, err := ext.callLLM(ctx, "m", "sys", "user")
+	if !errors.Is(err, context.DeadlineExceeded) || calls != 1 {
+		t.Fatalf("deadline during retry: calls=%d err=%v", calls, err)
 	}
 }

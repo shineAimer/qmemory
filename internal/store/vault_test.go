@@ -9,6 +9,9 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
+
+	"github.com/mattn/go-sqlite3"
 )
 
 func TestVaultLifecycleIsolationAndSync(t *testing.T) {
@@ -524,6 +527,10 @@ func TestIndexCollapsedTopicDirectoryAndSearchQuality(t *testing.T) {
 	}
 
 	idx := v.ReadProjectIndexFast("big-app")
+	raw, err := os.ReadFile(filepath.Join(v.projectBaseDir("big-app"), "INDEX.md"))
+	if err != nil || !utf8.Valid(raw) || utf8.RuneCount(raw) > 1450 {
+		t.Fatalf("INDEX.md runes=%d err=%v", utf8.RuneCount(raw), err)
+	}
 	if !strings.Contains(idx, "覆盖主题：") {
 		t.Fatalf("expected collapsed topic directory in INDEX.md, got:\n%s", idx)
 	}
@@ -625,5 +632,186 @@ func TestHealthCheckFindsNearDuplicateTitles(t *testing.T) {
 	const want = "demo (decision): 网关转发端口8080配置方法 ≈ 网关转发端口8080配置说明"
 	if len(report.DuplicateTitles) != 1 || report.DuplicateTitles[0] != want {
 		t.Fatalf("DuplicateTitles = %q, want [%q]", report.DuplicateTitles, want)
+	}
+}
+
+func TestProjectIndexErrorAndRecovery(t *testing.T) {
+	v, err := OpenVault(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	card := Card{Project: "demo", TopicKey: "docs/format", Title: "格式要求", Type: TypeRule, Conclusion: "使用统一格式"}
+	idx := filepath.Join(v.projectBaseDir(card.Project), "INDEX.md")
+	if err := os.MkdirAll(idx, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.UpsertCard(card, false, time.Time{}); err == nil || !strings.Contains(err.Error(), "INDEX.md") {
+		t.Errorf("missing index write error: %v", err)
+	}
+	if _, err := v.Sync(); err == nil {
+		t.Error("Sync ignored invalid index")
+	}
+	for _, op := range []string{"sync", "health", "upsert"} {
+		if err := os.Remove(idx); err != nil {
+			t.Fatal(err)
+		}
+		if got := v.ReadProjectIndexFast(card.Project); got != "" {
+			t.Fatal("fast read should return empty")
+		}
+		switch op {
+		case "sync":
+			_, err = v.Sync()
+		case "health":
+			_, err = v.HealthCheck(14, time.Time{})
+		case "upsert":
+			_, err = v.UpsertCard(card, false, time.Time{})
+		}
+		if err != nil || !strings.Contains(v.ReadProjectIndexFast(card.Project), card.Title) {
+			t.Fatalf("%s failed to repair missing index: %v", op, err)
+		}
+	}
+}
+
+func TestFailedHookLifecycle(t *testing.T) {
+	v, err := OpenVault(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	fh := FailedHook{
+		SessionKey: "codex:sk-sessiontest", Project: "demo/sk-projecttest",
+		TranscriptPath: "/tmp/sk-pathtest/a.jsonl", CWDHint: "/tmp/sk-cwdtest",
+		LastError: "TOKEN=firsttest", Attempts: 42, UpdatedAt: "ignored",
+	}
+	if err := v.RecordFailedHook(fh); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := v.ListFailedHooks(fh.Project, 0)
+	if err != nil || len(rows) != 1 || rows[0].Attempts != 1 {
+		t.Fatalf("first record: %+v err=%v", rows, err)
+	}
+	got := rows[0]
+	if got.SessionKey != "codex:[REDACTED]" || got.Project != "demo/[REDACTED]" ||
+		got.LastError != "[REDACTED]" || got.TranscriptPath != fh.TranscriptPath || got.CWDHint != fh.CWDHint {
+		t.Fatalf("unexpected redaction/path preservation: %+v", got)
+	}
+	if _, err := time.Parse(time.RFC3339Nano, got.UpdatedAt); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.RecordFailedHook(FailedHook{SessionKey: "other", Project: "alternate"}); err != nil {
+		t.Fatal(err)
+	}
+	fh.TranscriptPath, fh.CWDHint, fh.LastError = "/tmp/b.jsonl", "/workspace", "timeout"
+	if err := v.RecordFailedHook(fh); err != nil {
+		t.Fatal(err)
+	}
+	rows, err = v.ListFailedHooks("", 1)
+	if err != nil || len(rows) != 1 || rows[0].Attempts != 2 || rows[0].LastError != "timeout" ||
+		rows[0].TranscriptPath != fh.TranscriptPath || rows[0].CWDHint != fh.CWDHint {
+		t.Fatalf("latest failure: %+v err=%v", rows, err)
+	}
+	rows, err = v.ListFailedHooks("alternate", 0)
+	if err != nil || len(rows) != 1 || rows[0].SessionKey != "other" {
+		t.Fatalf("project filter: %+v err=%v", rows, err)
+	}
+	rep, err := v.HealthCheck(0, time.Time{})
+	if err != nil || rep.FailedHooks != 2 {
+		t.Fatalf("health: %+v err=%v", rep, err)
+	}
+	for _, key := range []string{fh.SessionKey, fh.SessionKey, "other"} {
+		if err := v.ClearFailedHook(key); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n, err := v.CountFailedHooks(); err != nil || n != 0 {
+		t.Fatalf("after clear: count=%d err=%v", n, err)
+	}
+}
+
+func TestFailedHookWriteContention(t *testing.T) {
+	dir := t.TempDir()
+	a, err := OpenVault(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	b, err := OpenVault(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	fh := FailedHook{SessionKey: "shared", Project: "demo", TranscriptPath: "/tmp/session.jsonl"}
+
+	// Hold an immediate writer transaction and verify actual SQLITE_BUSY
+	// on the other handle, without relying on a scheduling delay.
+	tx, err := a.db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err := b.db.Exec("PRAGMA busy_timeout=0"); err != nil {
+		t.Fatal(err)
+	}
+	var busy sqlite3.Error
+	if err := b.RecordFailedHook(fh); !errors.As(err, &busy) || busy.Code != sqlite3.ErrBusy {
+		t.Fatalf("expected writer contention, got %v", err)
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.db.Exec("PRAGMA busy_timeout=5000"); err != nil {
+		t.Fatal(err)
+	}
+
+	const workers = 16
+	ready := sync.WaitGroup{}
+	ready.Add(workers)
+	start := make(chan struct{})
+	results := make(chan error, workers)
+	for i := range workers {
+		v := []*Vault{a, b}[i%2]
+		go func() {
+			ready.Done()
+			<-start
+			results <- v.RecordFailedHook(fh)
+		}()
+	}
+	ready.Wait()
+	close(start)
+	for range workers {
+		if err := <-results; err != nil {
+			t.Errorf("record shared session: %v", err)
+		}
+	}
+	rows, err := a.ListFailedHooks("", 0)
+	if err != nil || len(rows) != 1 || rows[0].Attempts != workers {
+		t.Fatalf("lost updates: %+v err=%v", rows, err)
+	}
+}
+
+func TestIndexBudgetIncludesLongRedlines(t *testing.T) {
+	v, err := OpenVault(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	for i := range 6 {
+		if _, err := v.UpsertCard(Card{
+			ID:      fmt.Sprintf("%s%d", strings.Repeat("A", 210), i),
+			Project: "rules", TopicKey: fmt.Sprintf("format/rule-%d", i),
+			Type: TypeRule, Title: fmt.Sprintf("规则%d", i), Conclusion: strings.Repeat("约束", 40),
+		}, false, time.Time{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	raw, err := os.ReadFile(filepath.Join(v.projectBaseDir("rules"), "INDEX.md"))
+	if err != nil || !utf8.Valid(raw) || utf8.RuneCount(raw) > 1450 {
+		t.Fatalf("INDEX.md runes=%d err=%v", utf8.RuneCount(raw), err)
+	}
+	idx := string(raw)
+	hidden := 6 - strings.Count(idx, "- [")
+	if hidden < 1 || !strings.Contains(idx, fmt.Sprintf("其余 %d 张卡覆盖主题：format(%d)", hidden, hidden)) || !strings.HasSuffix(idx, "）\n") {
+		t.Fatalf("incomplete redline footer: %s", idx)
 	}
 }
