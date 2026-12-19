@@ -223,10 +223,9 @@ CREATE TABLE IF NOT EXISTS chunks (
 );
 CREATE INDEX IF NOT EXISTS idx_chunks_card ON chunks(card_id);
 
-CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
-	title_tokens,
-	body_tokens,
-	tokenize='unicode61'
+CREATE TABLE IF NOT EXISTS index_meta (
+	key TEXT PRIMARY KEY,
+	value TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS ingested_sessions (
@@ -252,7 +251,24 @@ CREATE TABLE IF NOT EXISTS failed_hooks (
 	if _, err := v.db.Exec(schema); err != nil {
 		return fmt.Errorf("init sqlite schema (ensure built with -tags sqlite_fts5): %w", err)
 	}
-	return nil
+	current, err := tokenizerCurrent(v.db)
+	if err != nil {
+		return err
+	}
+	if !current {
+		// Recheck after acquiring the file lock in case another opener migrated first.
+		_, err = v.syncLocked()
+	}
+	return err
+}
+
+func tokenizerCurrent(db interface{ QueryRow(string, ...any) *sql.Row }) (bool, error) {
+	var version string
+	err := db.QueryRow(`SELECT value FROM index_meta WHERE key='tokenizer_version'`).Scan(&version)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return version == tokenizerVersion, err
 }
 
 // SanitizeProjectSlug enforces safe lowercase directory names and blocks traversal.
@@ -294,16 +310,7 @@ func (v *Vault) RebuildIndex() (int, error) {
 		return 0, err
 	}
 	defer v.unlockProcess()
-	for _, stmt := range []string{
-		`DELETE FROM chunks_fts`,
-		`DELETE FROM chunks`,
-		`DELETE FROM cards`,
-	} {
-		if _, err := v.db.Exec(stmt); err != nil {
-			return 0, err
-		}
-	}
-	return v.syncNoFlock()
+	return v.syncIndexNoFlock(true)
 }
 
 type diskCardMeta struct {
@@ -324,6 +331,10 @@ func (v *Vault) syncLocked() (int, error) {
 }
 
 func (v *Vault) syncNoFlock() (int, error) {
+	return v.syncIndexNoFlock(false)
+}
+
+func (v *Vault) syncIndexNoFlock(forceRebuild bool) (int, error) {
 	var found []diskCardMeta
 	touchedProjects := make(map[string]bool)
 
@@ -333,9 +344,9 @@ func (v *Vault) syncNoFlock() (int, error) {
 		if err != nil && !os.IsNotExist(err) {
 			return err
 		}
-		if err != nil || !st.Mode().IsRegular() {
-			touchedProjects[project] = true
-		}
+		// Remember empty projects too. A rebuild discards the old card rows
+		// before the normal deletion pass can flag their stale snapshots.
+		touchedProjects[project] = touchedProjects[project] || err != nil || !st.Mode().IsRegular()
 		for _, sub := range []struct {
 			name string
 			arch bool
@@ -407,11 +418,28 @@ func (v *Vault) syncNoFlock() (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	defer func() {
-		if err != nil {
-			_ = tx.Rollback()
+	defer tx.Rollback()
+	current, err := tokenizerCurrent(tx)
+	if err != nil {
+		return 0, err
+	}
+	rebuild := forceRebuild || !current
+	if rebuild {
+		// Change the tokenizer, derived rows and version atomically. Neither
+		// ingestion ledger participates in this transaction's writes.
+		if _, err := tx.Exec(`
+DROP TABLE IF EXISTS chunks_fts;
+DELETE FROM chunks;
+DELETE FROM cards;
+CREATE VIRTUAL TABLE chunks_fts USING fts5(
+	title_tokens, body_tokens, tokenize="unicode61 tokenchars '_-.'"
+);`); err != nil {
+			return 0, fmt.Errorf("rebuild index (ensure built with -tags sqlite_fts5): %w", err)
 		}
-	}()
+		if _, err := tx.Exec(`INSERT OR REPLACE INTO index_meta(key,value) VALUES ('tokenizer_version',?)`, tokenizerVersion); err != nil {
+			return 0, err
+		}
+	}
 
 	type dbMeta struct {
 		id      string
@@ -434,7 +462,9 @@ func (v *Vault) syncNoFlock() (int, error) {
 		}
 		existing[rel] = m
 	}
-	_ = rows.Close()
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
 
 	seenRel := make(map[string]bool, len(found))
 	liveIDs := make(map[string]bool, len(found))
@@ -464,7 +494,8 @@ func (v *Vault) syncNoFlock() (int, error) {
 		}
 
 		fallbackID := strings.TrimSuffix(filepath.Base(f.absPath), filepath.Ext(f.absPath))
-		card := ParseCardMarkdown(string(rawBytes), fallbackID, f.project)
+		clean, _ := ingest.Redact(string(rawBytes))
+		card := ParseCardMarkdown(clean, fallbackID, f.project)
 		card.Project = f.project
 		if f.inArch {
 			card.Status = StatusSuperseded
@@ -501,7 +532,10 @@ func (v *Vault) syncNoFlock() (int, error) {
 	}
 
 	var firstErr error
-	for proj := range touchedProjects {
+	for proj, changed := range touchedProjects {
+		if !changed && !rebuild {
+			continue
+		}
 		if err := v.writeProjectIndexLocked(proj); err != nil && firstErr == nil {
 			firstErr = fmt.Errorf("write INDEX.md for %s: %w", proj, err)
 		}
@@ -603,11 +637,30 @@ func (v *Vault) ActiveCards(project string) ([]Card, error) {
 }
 
 func (v *Vault) activeCardsLocked(project string) ([]Card, error) {
-	rows, err := v.db.Query(`
-SELECT id, project, topic_key, type, status, maturity, title, summary, valid_from, updated_at, rel_path
-FROM cards
-WHERE project = ? AND status = 'active'
-ORDER BY updated_at DESC, id ASC`, project)
+	return v.listCardsLocked(project, true)
+}
+
+// ListCardsSnapshot reads indexed metadata without syncing or opening Markdown
+// files. An empty project selects all projects, including personal.
+func (v *Vault) ListCardsSnapshot(project string) ([]Card, error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return v.listCardsLocked(project, false)
+}
+
+func (v *Vault) listCardsLocked(project string, activeOnly bool) ([]Card, error) {
+	query := `SELECT id, project, topic_key, type, status, maturity, title, summary,
+ valid_from, valid_until, supersedes, superseded_by, updated_at, rel_path
+FROM cards WHERE 1=1`
+	var args []any
+	if strings.TrimSpace(project) != "" {
+		query += " AND project = ?"
+		args = append(args, SanitizeProjectSlug(project))
+	}
+	if activeOnly {
+		query += " AND status = 'active'"
+	}
+	rows, err := v.db.Query(query+" ORDER BY project, updated_at DESC, id ASC", args...)
 	if err != nil {
 		return nil, err
 	}
@@ -615,18 +668,198 @@ ORDER BY updated_at DESC, id ASC`, project)
 	var out []Card
 	for rows.Next() {
 		var c Card
-		var ct, st, mat, summary, rel string
-		if err := rows.Scan(&c.ID, &c.Project, &c.TopicKey, &ct, &st, &mat, &c.Title, &summary, &c.ValidFrom, &c.UpdatedAt, &rel); err != nil {
+		var rel string
+		if err := rows.Scan(&c.ID, &c.Project, &c.TopicKey, &c.Type, &c.Status, &c.Maturity, &c.Title, &c.Conclusion, &c.ValidFrom, &c.ValidUntil, &c.Supersedes, &c.SupersededBy, &c.UpdatedAt, &rel); err != nil {
 			return nil, err
 		}
-		c.Type = CardType(ct)
-		c.Status = CardStatus(st)
-		c.Maturity = CardMaturity(mat)
-		c.Conclusion = summary
+		if !activeOnly {
+			c.Summary = c.Conclusion
+		}
 		c.FilePath = filepath.Join(v.root, filepath.FromSlash(rel))
 		out = append(out, c)
 	}
 	return out, rows.Err()
+}
+
+// GCPlan lists candidates for manual review. It never deletes cards.
+type GCPlan struct {
+	StaleDays      int    `json:"stale_days"`
+	StaleDiscussed []Card `json:"stale_discussed,omitempty"`
+	UnparsedDates  []Card `json:"unparsed_dates,omitempty"`
+	BrokenLinks    []Card `json:"broken_links,omitempty"`
+}
+
+// PlanGC checks both directions of history links within each project, including
+// archived cards. Only active drafts can be flagged as stale.
+func (v *Vault) PlanGC(project string, staleDays int, now time.Time) (*GCPlan, error) {
+	if staleDays <= 0 {
+		staleDays = 14
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if _, err := v.syncLocked(); err != nil {
+		return nil, err
+	}
+	cards, err := v.listCardsLocked(project, false)
+	if err != nil {
+		return nil, err
+	}
+	projects := make(map[string]string, len(cards))
+	for _, c := range cards {
+		projects[c.ID] = c.Project
+	}
+	plan := &GCPlan{StaleDays: staleDays}
+	cutoff := now.UTC().AddDate(0, 0, -staleDays)
+	for _, c := range cards {
+		for _, id := range []string{c.Supersedes, c.SupersededBy} {
+			if id != "" && (id == c.ID || projects[id] != c.Project) {
+				plan.BrokenLinks = append(plan.BrokenLinks, c)
+				break
+			}
+		}
+		if c.Status != StatusActive || c.Maturity != MaturityDiscussed {
+			continue
+		}
+		updated, err := time.Parse(time.RFC3339, strings.TrimSpace(c.UpdatedAt))
+		if err != nil {
+			plan.UnparsedDates = append(plan.UnparsedDates, c)
+		} else if updated.Before(cutoff) {
+			plan.StaleDiscussed = append(plan.StaleDiscussed, c)
+		}
+	}
+	return plan, nil
+}
+
+// cardForUpdateLocked requires both locks. Include manual edits made since the
+// last sync and verify that the file still describes the requested card.
+func (v *Vault) cardForUpdateLocked(id string) (*Card, string, error) {
+	if id == "" {
+		return nil, "", ErrNotFound
+	}
+	if _, err := v.syncNoFlock(); err != nil {
+		return nil, "", err
+	}
+	var project, rel string
+	var status CardStatus
+	err := v.db.QueryRow(`SELECT project, rel_path, status FROM cards WHERE id=?`, id).Scan(&project, &rel, &status)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, "", ErrNotFound
+	}
+	if err != nil {
+		return nil, "", err
+	}
+	path, err := v.safeJoinLocked(rel)
+	if err != nil {
+		return nil, "", err
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, "", err
+	}
+	fallback := strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
+	card := ParseCardMarkdown(string(raw), fallback, project)
+	if card.ID != id {
+		return nil, "", ErrNotFound
+	}
+	card.Project, card.FilePath, card.Status = project, path, status
+	return card, string(raw), nil
+}
+
+// PromoteCard updates only the selected active card's frontmatter.
+func (v *Vault) PromoteCard(cardID string, targetMaturity CardMaturity, now time.Time) (*Card, error) {
+	switch targetMaturity {
+	case MaturityConfirmed, MaturityImplemented, MaturityVerified:
+	default:
+		return nil, fmt.Errorf("invalid promotion target %q", targetMaturity)
+	}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if err := v.lockProcess(); err != nil {
+		return nil, err
+	}
+	defer v.unlockProcess()
+	card, raw, err := v.cardForUpdateLocked(cardID)
+	if err != nil {
+		return nil, err
+	}
+	if card.Status != StatusActive {
+		return nil, errors.New("cannot promote a superseded card")
+	}
+	if maturityRank(targetMaturity) < maturityRank(card.Maturity) {
+		return nil, errors.New("cannot downgrade card maturity")
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	updated := now.UTC().Format(time.RFC3339)
+	md, _ := ingest.Redact(promotedMarkdown(raw, targetMaturity, updated))
+	if err := writeFileAtomic(card.FilePath, []byte(md), 0600); err != nil {
+		return nil, err
+	}
+	if _, err := v.syncNoFlock(); err != nil {
+		return nil, err
+	}
+	result := ParseCardMarkdown(md, cardID, card.Project)
+	result.Project, result.FilePath, result.LastAction = card.Project, card.FilePath, "promoted"
+	return result, nil
+}
+
+// QuarantineCard moves the Markdown outside the indexed directories without
+// overwriting an earlier quarantine or breaking an active history reference.
+func (v *Vault) QuarantineCard(cardID string, now time.Time) (string, error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if err := v.lockProcess(); err != nil {
+		return "", err
+	}
+	defer v.unlockProcess()
+	card, raw, err := v.cardForUpdateLocked(cardID)
+	if err != nil {
+		return "", err
+	}
+	var ref string
+	err = v.db.QueryRow(`SELECT id FROM cards WHERE status='active' AND id<>? AND supersedes=? LIMIT 1`, cardID, cardID).Scan(&ref)
+	if err == nil {
+		return "", fmt.Errorf("card is referenced by active card %s via supersedes", ref)
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return "", err
+	}
+	dir := filepath.Join(v.projectBaseDir(card.Project), "quarantine")
+	if err := os.Mkdir(dir, 0700); err != nil && !os.IsExist(err) {
+		return "", err
+	}
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return "", err
+	}
+	if !info.IsDir() {
+		return "", ErrAccessDenied
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	dest := filepath.Join(dir, now.UTC().Format("20060102T150405.000000000Z-")+filepath.Base(card.FilePath))
+	if _, err := os.Lstat(dest); err == nil {
+		return "", os.ErrExist
+	} else if !os.IsNotExist(err) {
+		return "", err
+	}
+	if clean, hits := ingest.Redact(raw); hits > 0 {
+		if err := writeFileAtomic(dest, []byte(clean), 0600); err != nil {
+			return "", err
+		}
+		if err := os.Remove(card.FilePath); err != nil {
+			return dest, err
+		}
+	} else if err := os.Rename(card.FilePath, dest); err != nil {
+		return "", err
+	}
+	_, err = v.syncNoFlock()
+	return dest, err
 }
 
 func normalizeTitleForMatch(title string) string {
@@ -813,7 +1046,7 @@ func (v *Vault) UpsertCard(in Card, supersede bool, now time.Time) (*Card, error
 		} else {
 			in.ID = existID
 		}
-		md := FormatCardMarkdown(&in)
+		md, _ := ingest.Redact(FormatCardMarkdown(&in))
 		in.RawBody = ParseCardMarkdown(md, in.ID, in.Project).RawBody
 		targetAbs := oldAbs
 		if err := writeFileAtomic(targetAbs, []byte(md), 0o600); err != nil {
@@ -842,7 +1075,7 @@ func (v *Vault) UpsertCard(in Card, supersede bool, now time.Time) (*Card, error
 			oldCard.UpdatedAt = now.UTC().Format(time.RFC3339)
 			// Keep original RawBody untouched so zero historical nuance is lost!
 			oldCard.Conclusion = ""
-			archMD := FormatCardMarkdown(oldCard)
+			archMD, _ := ingest.Redact(FormatCardMarkdown(oldCard))
 			archPath := filepath.Join(archDir, filepath.Base(oldAbs))
 			if err := writeFileAtomic(archPath, []byte(archMD), 0o600); err != nil {
 				return nil, err
@@ -852,7 +1085,7 @@ func (v *Vault) UpsertCard(in Card, supersede bool, now time.Time) (*Card, error
 		in.Supersedes = existID
 	}
 
-	md := FormatCardMarkdown(&in)
+	md, _ := ingest.Redact(FormatCardMarkdown(&in))
 	in.RawBody = ParseCardMarkdown(md, in.ID, in.Project).RawBody
 	targetAbs := filepath.Join(cardsDir, SafeFilename(in.ID, in.TopicKey))
 	if err := writeFileAtomic(targetAbs, []byte(md), 0o600); err != nil {
@@ -1088,8 +1321,9 @@ func (v *Vault) Search(allowedProjects []string, query string, limit int, includ
 	if limit <= 0 {
 		limit = 8
 	}
-	if limit > 25 {
-		limit = 25
+	const maxHits = 25
+	if limit > maxHits {
+		limit = maxHits
 	}
 
 	resp := &SearchResponse{
@@ -1133,33 +1367,46 @@ LIMIT ?`, placeholders, statusClause)
 			h.Maturity = CardMaturity(mat)
 			resp.Hits = append(resp.Hits, h)
 		}
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
 	} else {
 		statusClause := "AND c.status = 'active'"
 		if includeArchived {
 			statusClause = ""
 		}
 		sqlStr := fmt.Sprintf(`
+WITH matches AS MATERIALIZED (
+ SELECT c.id, ch.chunk_id, bm25(chunks_fts, 3.0, 1.0) AS rank_score
+ FROM chunks_fts
+ JOIN chunks ch ON ch.chunk_id = chunks_fts.rowid
+ JOIN cards c ON c.id = ch.card_id
+ WHERE chunks_fts MATCH ? AND c.project IN (%s) %s
+), ranked AS (
+ SELECT *, ROW_NUMBER() OVER (PARTITION BY id ORDER BY rank_score ASC, chunk_id ASC) AS rn
+ FROM matches
+)
 SELECT c.id, c.project, c.topic_key, c.type, c.status, c.maturity, c.title,
-       ch.heading, ch.content, c.updated_at, c.superseded_by,
-       bm25(chunks_fts, 3.0, 1.0) AS rank_score
-FROM chunks_fts
-JOIN chunks ch ON ch.chunk_id = chunks_fts.rowid
-JOIN cards c ON c.id = ch.card_id
-WHERE chunks_fts MATCH ? AND c.project IN (%s) %s
-ORDER BY rank_score ASC, CASE WHEN c.project = ? THEN 0 ELSE 1 END, c.updated_at DESC
+       ch.heading, ch.content, c.updated_at, c.superseded_by, r.rank_score
+FROM ranked r
+JOIN cards c ON c.id = r.id
+JOIN chunks ch ON ch.chunk_id = r.chunk_id
+WHERE r.rn = 1
+ORDER BY r.rank_score ASC, CASE WHEN c.project = ? THEN 0 ELSE 1 END, c.updated_at DESC, c.id ASC
 LIMIT ?`, placeholders, statusClause)
 		args = append(args, ftsExpr)
 		for _, p := range scope {
 			args = append(args, p)
 		}
-		args = append(args, scope[0], limit*5)
+		// Rerank a bounded set of distinct cards even for a one-hit request.
+		args = append(args, scope[0], maxHits)
 
 		rows, err := v.db.Query(sqlStr, args...)
 		if err != nil {
 			return nil, err
 		}
 		defer rows.Close()
-		seenCard := make(map[string]bool)
+		phrase := strings.ToLower(singleLine(query))
 		for rows.Next() {
 			var h SearchHit
 			var ct, st, mat, content string
@@ -1168,19 +1415,27 @@ LIMIT ?`, placeholders, statusClause)
 				&h.Heading, &content, &h.UpdatedAt, &h.Superseded, &rawRank); err != nil {
 				return nil, err
 			}
-			if seenCard[h.ID] {
-				continue
-			}
-			seenCard[h.ID] = true
 			h.Type = CardType(ct)
 			h.Status = CardStatus(st)
 			h.Maturity = CardMaturity(mat)
 			h.Snippet = truncateRunes(singleLine(content), 130)
 			h.Score = -rawRank
-			resp.Hits = append(resp.Hits, h)
-			if len(resp.Hits) >= limit {
-				break
+			switch {
+			case strings.EqualFold(h.ID, phrase), strings.EqualFold(h.Title, phrase):
+				h.Score *= 3
+			case strings.Contains(strings.ToLower(h.Title), phrase), strings.Contains(strings.ToLower(h.TopicKey), phrase):
+				h.Score *= 2
+			case strings.Contains(strings.ToLower(h.Heading), phrase), strings.Contains(strings.ToLower(singleLine(content)), phrase):
+				h.Score *= 1.5
 			}
+			resp.Hits = append(resp.Hits, h)
+		}
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
+		sort.SliceStable(resp.Hits, func(i, j int) bool { return resp.Hits[i].Score > resp.Hits[j].Score })
+		if len(resp.Hits) > limit {
+			resp.Hits = resp.Hits[:limit]
 		}
 	}
 

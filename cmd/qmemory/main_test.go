@@ -398,3 +398,72 @@ func TestHookFailurePersistsAndRetryReplays(t *testing.T) {
 		t.Fatalf("expected 1 persisted card after retry, got %+v err=%v", cards, err)
 	}
 }
+
+func TestGCPlanPromoteQuarantineAndReportHTML(t *testing.T) {
+	base := t.TempDir()
+	vaultDir := filepath.Join(base, "vault")
+	v, err := store.OpenVault(vaultDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldTime := time.Now().UTC().Add(-20 * 24 * time.Hour)
+	c1, err := v.UpsertCard(store.Card{
+		Project: "acme-app", TopicKey: "draft/promote-me", Type: store.TypeDecision, Maturity: store.MaturityDiscussed,
+		Title: "待晋升架构决策", Conclusion: "先试运行一周",
+	}, false, oldTime)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c2, err := v.UpsertCard(store.Card{
+		Project: "acme-app", TopicKey: "draft/quarantine-me", Type: store.TypeBugfix, Maturity: store.MaturityDiscussed,
+		Title: "待隔离旧草稿", Conclusion: "临时排查",
+	}, false, oldTime)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = v.Close()
+
+	// 1. Default gc outputs read-only plan
+	var planBuf bytes.Buffer
+	if err := runGCTo([]string{"--vault", vaultDir, "--project", "acme-app", "--json"}, &planBuf); err != nil {
+		t.Fatalf("runGC plan: %v", err)
+	}
+	var plan store.GCPlan
+	if err := json.Unmarshal(planBuf.Bytes(), &plan); err != nil {
+		t.Fatalf("unmarshal gc plan: %v", err)
+	}
+	if len(plan.StaleDiscussed) != 2 {
+		t.Fatalf("expected 2 stale discussed cards, got %d", len(plan.StaleDiscussed))
+	}
+
+	// 2. Explicit promote & quarantine
+	var promoBuf bytes.Buffer
+	if err := runGCTo([]string{"--vault", vaultDir, "--promote", c1.ID, "--maturity", "confirmed"}, &promoBuf); err != nil {
+		t.Fatalf("runGC promote: %v", err)
+	}
+	if !strings.Contains(promoBuf.String(), "maturity=confirmed") {
+		t.Fatalf("unexpected promote output: %s", promoBuf.String())
+	}
+
+	var quarBuf bytes.Buffer
+	if err := runGCTo([]string{"--vault", vaultDir, "--quarantine", c2.ID}, &quarBuf); err != nil {
+		t.Fatalf("runGC quarantine: %v", err)
+	}
+	if !strings.Contains(quarBuf.String(), "quarantine") {
+		t.Fatalf("unexpected quarantine output: %s", quarBuf.String())
+	}
+
+	// 3. Offline HTML dashboard generation
+	htmlPath := filepath.Join(base, "dashboard.html")
+	var outBuf bytes.Buffer
+	if err := runReportTo([]string{"--vault", vaultDir, "--html", "--out", htmlPath}, &outBuf); err != nil {
+		t.Fatalf("runReport --html: %v", err)
+	}
+	htmlBytes, err := os.ReadFile(htmlPath)
+	if err != nil {
+		t.Fatalf("read dashboard html: %v", err)
+	}
+	if !strings.Contains(string(htmlBytes), "QMemory 知识星图与健康看板") || !strings.Contains(string(htmlBytes), c1.ID) {
+		t.Fatalf("dashboard html missing expected content")
+	}
+}

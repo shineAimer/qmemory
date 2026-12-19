@@ -77,12 +77,18 @@ qmemory read --cwd /workspace/acme-app --history <CARD_ID>
 qmemory retry --dry-run
 qmemory retry --project acme-app --limit 20
 
-# 6. 查看知识库全局统计与近 7 天使用效果/健康体检报告
+# 6. 卡片生命周期治理（默认只读预览，支持按 ID 晋升或可逆隔离超期草稿）
+qmemory gc
+qmemory gc --promote <CARD_ID> --maturity confirmed
+qmemory gc --quarantine <CARD_ID>
+
+# 7. 查看知识库全局统计、健康体检报告与零依赖离线 HTML 知识看板
 qmemory status
 qmemory report --days 7
 qmemory report --days 7 --cwd /workspace/acme-app --json
+qmemory report --days 7 --html --out /tmp/qmemory-dashboard.html
 
-# 7. 启动按 CWD 硬隔离的 stdio MCP 服务
+# 8. 启动按 CWD 硬隔离的 stdio MCP 服务
 qmemory mcp
 ```
 

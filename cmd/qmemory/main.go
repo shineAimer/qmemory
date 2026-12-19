@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"qmemory/internal/backfill"
+	"qmemory/internal/dashboard"
 	"qmemory/internal/extract"
 	"qmemory/internal/ingest"
 	"qmemory/internal/mcp"
@@ -56,6 +57,8 @@ func main() {
 		return
 	case "retry":
 		err = runRetry(ctx, args)
+	case "gc":
+		err = runGC(args)
 	case "index":
 		err = runIndex(args)
 	case "sync":
@@ -1120,6 +1123,8 @@ func runReportTo(args []string, out io.Writer) error {
 	days := fs.Int("days", 7, "Telemetry aggregation window in days")
 	staleDays := fs.Int("stale-days", 14, "Flag discussed cards older than this many days")
 	jsonOut := fs.Bool("json", false, "Output structured JSON instead of human-readable summary")
+	htmlOut := fs.Bool("html", false, "Output self-contained offline HTML dashboard")
+	outFile := fs.String("out", "", "Optional output file path (used with --html or --json)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -1156,8 +1161,35 @@ func runReportTo(args []string, out io.Writer) error {
 		Health:        hr,
 		AgentsDrift:   drift,
 	}
+	if *htmlOut {
+		cards, snapErr := vault.ListCardsSnapshot("")
+		if snapErr != nil {
+			return snapErr
+		}
+		targetOut := out
+		if p := strings.TrimSpace(*outFile); p != "" {
+			f, fErr := os.OpenFile(p, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+			if fErr != nil {
+				return fErr
+			}
+			defer f.Close()
+			targetOut = f
+		}
+		return dashboard.RenderHTML(targetOut, dashboard.Input{
+			GeneratedAt: now,
+			VaultRoot:   vault.Root(),
+			Days:        *days,
+			StaleDays:   *staleDays,
+			Cards:       cards,
+			Telemetry:   sum,
+			Health:      hr,
+		})
+	}
 	if *jsonOut {
 		b, _ := json.MarshalIndent(rep, "", "  ")
+		if p := strings.TrimSpace(*outFile); p != "" {
+			return os.WriteFile(p, append(b, '\n'), 0o600)
+		}
 		_, err = fmt.Fprintln(out, string(b))
 		return err
 	}
@@ -1256,12 +1288,102 @@ func runReportTo(args []string, out io.Writer) error {
 	return nil
 }
 
+func runGC(args []string) error {
+	return runGCTo(args, os.Stdout)
+}
+
+func runGCTo(args []string, out io.Writer) error {
+	fs := flag.NewFlagSet("gc", flag.ContinueOnError)
+	vaultDir := fs.String("vault", "", "Vault directory")
+	project := fs.String("project", "", "Filter GC plan by project slug")
+	staleDays := fs.Int("stale-days", 14, "Flag discussed cards older than this many days")
+	promoteID := fs.String("promote", "", "Explicitly promote card ID out of discussed draft")
+	maturity := fs.String("maturity", "confirmed", "Target maturity for --promote (confirmed|implemented|verified)")
+	quarantineID := fs.String("quarantine", "", "Explicitly move card ID to reversible quarantine/ directory")
+	jsonOut := fs.Bool("json", false, "Output structured JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if strings.TrimSpace(*promoteID) != "" && strings.TrimSpace(*quarantineID) != "" {
+		return errors.New("--promote and --quarantine cannot be combined")
+	}
+
+	vault, err := openDefaultVault(*vaultDir)
+	if err != nil {
+		return err
+	}
+	defer vault.Close()
+	now := time.Now().UTC()
+
+	if id := strings.TrimSpace(*promoteID); id != "" {
+		card, pErr := vault.PromoteCard(id, store.CardMaturity(strings.TrimSpace(*maturity)), now)
+		if pErr != nil {
+			return pErr
+		}
+		if *jsonOut {
+			b, _ := json.MarshalIndent(card, "", "  ")
+			_, err = fmt.Fprintln(out, string(b))
+			return err
+		}
+		_, err = fmt.Fprintf(out, "Promoted [%s] (%s) -> maturity=%s\n", card.ID, card.Project, card.Maturity)
+		return err
+	}
+
+	if id := strings.TrimSpace(*quarantineID); id != "" {
+		qPath, qErr := vault.QuarantineCard(id, now)
+		if qErr != nil {
+			return qErr
+		}
+		if *jsonOut {
+			b, _ := json.MarshalIndent(map[string]string{"id": id, "quarantined_path": qPath}, "", "  ")
+			_, err = fmt.Fprintln(out, string(b))
+			return err
+		}
+		_, err = fmt.Fprintf(out, "Quarantined [%s] -> %s\n", id, qPath)
+		return err
+	}
+
+	plan, err := vault.PlanGC(strings.TrimSpace(*project), *staleDays, now)
+	if err != nil {
+		return err
+	}
+	if *jsonOut {
+		b, _ := json.MarshalIndent(plan, "", "  ")
+		_, err = fmt.Fprintln(out, string(b))
+		return err
+	}
+	fmt.Fprintf(out, "=== QMemory 卡片治理计划（默认只读预览，超期阈值 %d 天）===\n\n", plan.StaleDays)
+	fmt.Fprintf(out, "[超期未确认草稿] (%d 张)\n", len(plan.StaleDiscussed))
+	if len(plan.StaleDiscussed) == 0 {
+		fmt.Fprintln(out, "  无")
+	} else {
+		for _, c := range plan.StaleDiscussed {
+			fmt.Fprintf(out, "  - [%s] (%s) %s (更新于 %s)\n    确认晋升: qmemory gc --promote %s --maturity confirmed\n    可逆隔离: qmemory gc --quarantine %s\n",
+				c.ID, c.Project, c.Title, c.UpdatedAt[:min(10, len(c.UpdatedAt))], c.ID, c.ID)
+		}
+	}
+	if len(plan.UnparsedDates) > 0 {
+		fmt.Fprintf(out, "\n[日期无法解析的草稿] (%d 张，请人工核对)\n", len(plan.UnparsedDates))
+		for _, c := range plan.UnparsedDates {
+			fmt.Fprintf(out, "  - [%s] (%s) %s (updated_at=%q)\n", c.ID, c.Project, c.Title, c.UpdatedAt)
+		}
+	}
+	if len(plan.BrokenLinks) > 0 {
+		fmt.Fprintf(out, "\n[历史替代断链提示] (%d 张)\n", len(plan.BrokenLinks))
+		for _, c := range plan.BrokenLinks {
+			fmt.Fprintf(out, "  - [%s] (%s) %s (supersedes=%s)\n", c.ID, c.Project, c.Title, c.Supersedes)
+		}
+	}
+	return nil
+}
+
 func printUsage() {
-	fmt.Fprintln(os.Stderr, `qmemory v0.3 - Local-first Markdown + SQLite FTS5 Knowledge Base
+	fmt.Fprintln(os.Stderr, `qmemory v0.4 - Local-first Markdown + SQLite FTS5 Knowledge Base
 
 Commands:
   qmemory backfill [--project <slug>] [--limit <n>] [--file <jsonl>] [--dry-run]
   qmemory retry    [--project <slug>] [--limit <n>] [--dry-run] [--vault <dir>]
+  qmemory gc       [--project <slug>] [--stale-days 14] [--promote <id> --maturity confirmed | --quarantine <id>] [--json] [--vault <dir>]
   qmemory mcp      [--cwd <dir>] [--vault <dir>]
   qmemory hook     [--async] [--debounce 90s] [--file <jsonl>] [--cwd <dir>] [--vault <dir>]
   qmemory index    [--cwd <dir>] [--vault <dir>]
@@ -1269,5 +1391,5 @@ Commands:
   qmemory search   [--cwd <dir>] [--limit <n>] [--archived] <query>
   qmemory read     [--cwd <dir>] [--history] <card-id>
   qmemory status   [--vault <dir>]
-  qmemory report   [--days 7] [--stale-days 14] [--cwd <dir>] [--json] [--vault <dir>]`)
+  qmemory report   [--days 7] [--stale-days 14] [--cwd <dir>] [--json | --html] [--out <file>] [--vault <dir>]`)
 }

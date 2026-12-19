@@ -10,93 +10,54 @@ func isCJK(r rune) bool {
 	return unicode.Is(unicode.Han, r)
 }
 
-// TokenizeForFTS converts mixed Chinese + code text into space-separated tokens
-// suitable for SQLite FTS5 unicode61 BM25 indexing:
-//   - Preserves full code identifiers (e.g., "seed-481", "stored_card", "storedcard", "409")
-//   - Splits camelCase, snake_case, and kebab-case into sub-tokens ("stored", "card", "seed", "481")
-//   - Emits CJK bigrams + unigrams so multi-character Chinese terms rank higher via BM25
-//     while single-character lookups still match.
+const tokenizerVersion = "v2"
+
+// TokenizeForFTS emits each token at most once per FTS column. The unicode61
+// tokenizer treats _-. as token characters, so originals and parts stay distinct.
 func TokenizeForFTS(text string) string {
-	if strings.TrimSpace(text) == "" {
-		return ""
-	}
-	var out []string
-	runes := []rune(text)
-	n := len(runes)
-
-	i := 0
-	for i < n {
-		r := runes[i]
-		if isCJK(r) {
-			start := i
-			for i < n && isCJK(runes[i]) {
-				i++
-			}
-			seq := runes[start:i]
-			for _, cr := range seq {
-				out = append(out, string(cr))
-			}
-			for j := 0; j+1 < len(seq); j++ {
-				out = append(out, string(seq[j:j+2]))
-			}
-			continue
-		}
-
-		if !isCJK(r) && (unicode.IsLetter(r) || unicode.IsDigit(r)) {
-			start := i
-			for i < n && !isCJK(runes[i]) && (unicode.IsLetter(runes[i]) || unicode.IsDigit(runes[i]) || runes[i] == '_' || runes[i] == '-' || runes[i] == '.') {
-				i++
-			}
-			raw := strings.Trim(string(runes[start:i]), "_-.")
-			if raw == "" {
-				continue
-			}
-			lower := strings.ToLower(raw)
-			out = append(out, lower)
-
-			// Split camelCase / snake_case / kebab-case / dot-separated identifiers
-			parts := splitCodeIdentifier(raw)
-			if len(parts) > 1 {
-				for _, p := range parts {
-					pl := strings.ToLower(p)
-					if pl != "" && pl != lower {
-						out = append(out, pl)
-					}
-				}
-			}
-			continue
-		}
-		i++
-	}
-	return strings.Join(out, " ")
+	return strings.Join(ftsTerms(text, false), " ")
 }
 
-// TokenizeQueryForFTS builds an FTS5 MATCH expression from a natural language query.
-// It prioritizes bigrams and code identifiers (dropping redundant CJK unigrams when bigrams exist
-// for that CJK span) and joins distinct terms with OR so BM25 ranks multi-term overlap highest.
+// TokenizeQueryForFTS only quotes terms produced by the scanner. Its alphabet
+// excludes quotes and FTS syntax outside the quoted literals.
 func TokenizeQueryForFTS(query string) string {
-	if strings.TrimSpace(query) == "" {
-		return ""
+	terms := ftsTerms(query, true)
+	for i, t := range terms {
+		terms[i] = `"` + t + `"`
 	}
+	return strings.Join(terms, " OR ")
+}
+
+func ftsTerms(text string, query bool) []string {
 	var terms []string
 	seen := make(map[string]bool)
-	add := func(t string) {
-		t = strings.TrimSpace(t)
-		if t == "" || seen[t] {
+	add := func(term string) {
+		if term != "" && !seen[term] {
+			seen[term] = true
+			terms = append(terms, term)
+		}
+	}
+	// Expand only on the index side to avoid counting one synonym group
+	// multiple times when scoring a query.
+	identifier := func(term string) {
+		term = strings.ToLower(term)
+		add(term)
+		if query {
 			return
 		}
-		// Strip any FTS5 special syntax chars
-		cleaned := strings.Map(func(r rune) rune {
-			if unicode.IsLetter(r) || unicode.IsDigit(r) || isCJK(r) || r == '_' || r == '-' || r == '.' {
-				return r
-			}
-			return -1
-		}, t)
-		if cleaned == "" || seen[cleaned] {
-			return
+		switch term {
+		case "timeout", "etimeout", "timedout", "etimedout":
+			add("timeout")
+			add("etimeout")
+			add("timedout")
+			add("etimedout")
+		case "eof", "unexpectedeof":
+			add("eof")
+			add("unexpectedeof")
+		case "409", "conflict":
+			add("409")
+			add("conflict")
 		}
-		seen[cleaned] = true
-		terms = append(terms, `"`+cleaned+`"`)
 	}
 
 	// Common Chinese filler particles in questions that add noise to OR queries
@@ -105,7 +66,7 @@ func TokenizeQueryForFTS(query string) string {
 		"之前": true, "上次": true, "那个": true, "这个": true, "一下": true,
 	}
 
-	runes := []rune(query)
+	runes := []rune(text)
 	n := len(runes)
 	i := 0
 	for i < n {
@@ -116,13 +77,16 @@ func TokenizeQueryForFTS(query string) string {
 				i++
 			}
 			seq := runes[start:i]
-			if len(seq) == 1 {
-				add(string(seq[0]))
-			} else {
+			if !query || len(seq) == 1 {
+				for _, cr := range seq {
+					add(string(cr))
+				}
+			}
+			if len(seq) > 1 {
 				addedBigram := false
 				for j := 0; j+1 < len(seq); j++ {
 					bg := string(seq[j : j+2])
-					if !stopBigrams[bg] {
+					if !query || !stopBigrams[bg] {
 						add(bg)
 						addedBigram = true
 					}
@@ -144,17 +108,21 @@ func TokenizeQueryForFTS(query string) string {
 			if raw == "" {
 				continue
 			}
-			add(strings.ToLower(raw))
-			for _, p := range splitCodeIdentifier(raw) {
-				if len(p) >= 2 {
-					add(strings.ToLower(p))
+			identifier(raw)
+			parts := splitCodeIdentifier(raw)
+			if len(parts) > 1 {
+				identifier(strings.Join(parts, ""))
+				for _, p := range parts {
+					if !query || len(p) >= 2 {
+						identifier(p)
+					}
 				}
 			}
 			continue
 		}
 		i++
 	}
-	return strings.Join(terms, " OR ")
+	return terms
 }
 
 func splitCodeIdentifier(s string) []string {

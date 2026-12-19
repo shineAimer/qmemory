@@ -54,6 +54,9 @@ type Card struct {
 	Sources      []string     `json:"sources,omitempty"`
 	UpdatedAt    string       `json:"updated_at"`
 
+	// Summary is the indexed excerpt for metadata-only snapshots.
+	Summary string `json:"summary,omitempty"`
+
 	// Structured body sections (or raw body when user edits file freely)
 	Conclusion string `json:"conclusion,omitempty"`
 	Reason     string `json:"reason,omitempty"`
@@ -476,4 +479,35 @@ func truncateRunes(s string, limit int) string {
 		return string(r)
 	}
 	return string(r[:limit]) + "…"
+}
+
+// promotedMarkdown preserves custom frontmatter fields, comments and the
+// original Markdown body, including files that have no frontmatter yet.
+func promotedMarkdown(raw string, maturity CardMaturity, updatedAt string) string {
+	newline := "\n"
+	if strings.Contains(raw, "\r\n") {
+		newline = "\r\n"
+	}
+	fields := "maturity: " + quoteYAML(string(maturity)) + newline + "updated_at: " + quoteYAML(updatedAt) + newline
+	trimmed := strings.TrimLeft(raw, "\ufeff\r\n ")
+	first, rest, _ := strings.Cut(trimmed, "\n")
+	if strings.TrimSuffix(first, "\r") == "---" {
+		var b strings.Builder
+		b.WriteString(raw[:len(raw)-len(rest)])
+		for len(rest) > 0 {
+			line, after, _ := strings.Cut(rest, "\n")
+			if strings.TrimSuffix(line, "\r") == "---" {
+				b.WriteString(fields)
+				b.WriteString(rest)
+				return b.String()
+			}
+			key, _, ok := strings.Cut(line, ":")
+			key = strings.TrimSpace(key)
+			if !ok || (key != "maturity" && key != "updated_at") {
+				b.WriteString(rest[:len(rest)-len(after)])
+			}
+			rest = after
+		}
+	}
+	return "---" + newline + fields + "---" + newline + raw
 }
