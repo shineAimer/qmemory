@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -98,12 +99,19 @@ type ExtractedItem struct {
 	Tags          []string `json:"tags"`
 }
 
-// ExtractionResult holds the parsed response from DeepSeek Flash.
+// ExtractionResult holds validated items and the model that produced the final response.
 type ExtractionResult struct {
+	ModelUsed    string          `json:"model_used,omitempty"`
 	Action       string          `json:"action"` // "skip" | "save"
 	Brief        string          `json:"brief"`
 	Items        []ExtractedItem `json:"items"`
 	DroppedQuote int             `json:"dropped_unverified_quotes"`
+}
+
+func (r *ExtractionResult) proposesSupersede() bool {
+	return r.Action == "save" && slices.ContainsFunc(r.Items, func(it ExtractedItem) bool {
+		return strings.EqualFold(strings.TrimSpace(it.Mode), "supersede")
+	})
 }
 
 // Extractor runs the 4-question distillation pipeline with quote verification.
@@ -154,6 +162,9 @@ func ShouldPreSkip(rec *ingest.SessionRecord) bool {
 
 // Extract analyzes a redacted SessionRecord against existing active project cards.
 func (e *Extractor) Extract(ctx context.Context, project string, rec *ingest.SessionRecord, existingActive []store.Card) (*ExtractionResult, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if ShouldPreSkip(rec) {
 		return &ExtractionResult{Action: "skip"}, nil
 	}
@@ -163,46 +174,50 @@ func (e *Extractor) Extract(ctx context.Context, project string, rec *ingest.Ses
 
 	prompt := buildExtractionPrompt(project, corpus, existingActive)
 	model := e.cfg.Model
-	if e.cfg.MergeModel != "" && len(existingActive) > 0 {
-		// Use base model by default; MergeModel is available when explicitly configured
-		model = e.cfg.Model
-	}
-
+	merge := e.cfg.MergeModel
+	// Parse recovery and independent supersede review share one extra pass.
 	var parsed *ExtractionResult
 	for attempt := 0; ; attempt++ {
 		raw, err := e.callLLM(ctx, model, systemPrompt, prompt)
 		if err != nil {
 			return nil, err
 		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		parsed, err = parseExtractionJSON(raw)
 		if err == nil {
+			if attempt == 0 && merge != "" && merge != model && parsed.proposesSupersede() {
+				model = merge
+				prompt += "\n请独立复核会话是否明确推翻已有核心结论，仅在原文依据充分时使用 supersede，返回完整提炼结果。"
+				continue
+			}
 			break
 		}
 		if attempt == 1 {
 			return nil, fmt.Errorf("parse extraction json: %w", err)
+		}
+		if merge != "" {
+			model = merge
 		}
 		if err := e.waitRetry(ctx); err != nil {
 			return nil, err
 		}
 	}
 
-	parsed.Brief, _ = ingest.Redact(strings.TrimSpace(parsed.Brief))
-	if strings.EqualFold(parsed.Action, "skip") || len(parsed.Items) == 0 {
-		return &ExtractionResult{
-			Action: "skip",
-			Brief:  parsed.Brief,
-		}, nil
+	brief, _ := ingest.Redact(strings.TrimSpace(parsed.Brief))
+	result := &ExtractionResult{Action: "skip", ModelUsed: model, Brief: brief}
+	if parsed.Action == "skip" {
+		return result, nil
 	}
 
 	// Verify quotes against actual transcript corpus and redact all fields
-	var valid []ExtractedItem
-	dropped := 0
 	for _, it := range parsed.Items {
 		if strings.TrimSpace(it.Title) == "" || strings.TrimSpace(it.Conclusion) == "" {
 			continue
 		}
 		if !VerifyQuote(corpus, it.Quote) {
-			dropped++
+			result.DroppedQuote++
 			continue
 		}
 		it.Title, _ = ingest.Redact(strings.TrimSpace(it.Title))
@@ -224,22 +239,13 @@ func (e *Extractor) Extract(ctx context.Context, project string, rec *ingest.Ses
 		for i := range it.Tags {
 			it.Tags[i], _ = ingest.Redact(strings.TrimSpace(it.Tags[i]))
 		}
-		valid = append(valid, it)
+		result.Items = append(result.Items, it)
 	}
 
-	if len(valid) == 0 {
-		return &ExtractionResult{
-			Action:       "skip",
-			Brief:        parsed.Brief,
-			DroppedQuote: dropped,
-		}, nil
+	if len(result.Items) > 0 {
+		result.Action = "save"
 	}
-	return &ExtractionResult{
-		Action:       "save",
-		Brief:        parsed.Brief,
-		Items:        valid,
-		DroppedQuote: dropped,
-	}, nil
+	return result, nil
 }
 
 // VerifyQuote checks that `quote` contains meaningful lexical text (at least 4 letter/Han runes,

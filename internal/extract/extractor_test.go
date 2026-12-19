@@ -235,7 +235,7 @@ func TestExtractParseRetry(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
-			ext := NewExtractor(Config{BaseURL: "http://localhost", RetryBackoff: time.Millisecond})
+			ext := NewExtractor(Config{BaseURL: "http://localhost", Model: "flash", MergeModel: "pro", RetryBackoff: time.Millisecond})
 			calls := 0
 			ext.client.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
 				calls++
@@ -279,5 +279,83 @@ func TestCallLLMBackoffDeadline(t *testing.T) {
 	_, err := ext.callLLM(ctx, "m", "sys", "user")
 	if !errors.Is(err, context.DeadlineExceeded) || calls != 1 {
 		t.Fatalf("deadline during retry: calls=%d err=%v", calls, err)
+	}
+}
+
+func TestExtractModelRouting(t *testing.T) {
+	const (
+		save    = `{"action":"save","model_used":"untrusted","items":[{"mode":"create","title":"超时规则","conclusion":"超时调整为三十秒","quote":"请求超时调整为三十秒"}]}`
+		replace = `{"action":"save","items":[{"mode":"supersede","topic_key":"rpc/timeout","title":"超时规则","conclusion":"超时调整为三十秒","quote":"请求超时调整为三十秒"}]}`
+		skip    = `{"action":"skip","brief":"保留原规则"}`
+		bad     = `{"action":`
+	)
+	for _, tc := range []struct {
+		name, merge     string
+		replies, models []string
+		action          string
+	}{
+		{"no merge", "", []string{replace}, []string{"flash"}, "save"},
+		{"retry primary", "", []string{bad, save}, []string{"flash", "flash"}, "save"},
+		{"normal", "pro", []string{save}, []string{"flash"}, "save"},
+		{"same model", "flash", []string{replace}, []string{"flash"}, "save"},
+		{"parse recovery", "pro", []string{bad, replace}, []string{"flash", "pro"}, "save"},
+		{"review declines", "pro", []string{replace, skip}, []string{"flash", "pro"}, "skip"},
+		{"review confirms", "pro", []string{replace, replace}, []string{"flash", "pro"}, "save"},
+		{"review malformed", "pro", []string{replace, bad}, []string{"flash", "pro"}, ""},
+		{"parse exhausted", "pro", []string{bad, bad}, []string{"flash", "pro"}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ext := NewExtractor(Config{BaseURL: "http://localhost", Model: "flash", MergeModel: tc.merge, RetryBackoff: time.Millisecond})
+			calls := 0
+			ext.client.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				if calls >= len(tc.models) {
+					t.Fatal("unexpected extra request")
+				}
+				data, err := io.ReadAll(req.Body)
+				if err != nil || strings.Contains(string(data), "sk-privateproject") {
+					t.Fatalf("prompt redaction failed: %v", err)
+				}
+				var payload struct{ Model string }
+				if err := json.Unmarshal(data, &payload); err != nil || payload.Model != tc.models[calls] {
+					t.Errorf("request %d model=%q want %q err=%v", calls+1, payload.Model, tc.models[calls], err)
+				}
+				body, _ := json.Marshal(map[string]any{"choices": []any{map[string]any{"message": map[string]string{"content": tc.replies[calls]}}}})
+				calls++
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(string(body)))}, nil
+			})
+			rec := &ingest.SessionRecord{Turns: []ingest.Turn{{UserText: "现在确认请求超时调整为三十秒。"}}}
+			var cards []store.Card
+			if tc.replies[0] != bad {
+				cards = make([]store.Card, 20)
+				cards[0] = store.Card{TopicKey: "rpc/timeout", Title: "超时规则", Conclusion: "默认六十秒"}
+			}
+			got, err := ext.Extract(t.Context(), "sk-privateproject", rec, cards)
+			if calls != len(tc.models) {
+				t.Fatalf("calls=%d want %d", calls, len(tc.models))
+			}
+			if tc.action == "" {
+				if err == nil || got != nil {
+					t.Fatalf("expected parse error without fallback to unreviewed items, got %+v err=%v", got, err)
+				}
+				return
+			}
+			if err != nil || got.Action != tc.action || got.ModelUsed != tc.models[calls-1] {
+				t.Fatalf("result=%+v err=%v", got, err)
+			}
+		})
+	}
+}
+
+func TestExtractCanceledBeforeRequest(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	ext := NewExtractor(Config{Model: "flash", MergeModel: "pro"})
+	ext.client.Transport = roundTripFunc(func(*http.Request) (*http.Response, error) {
+		t.Fatal("unexpected request after cancellation")
+		return nil, context.Canceled
+	})
+	rec := &ingest.SessionRecord{Turns: []ingest.Turn{{UserText: "现在确认请求超时调整为三十秒。"}}}
+	if _, err := ext.Extract(ctx, "rpc", rec, nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected canceled, got %v", err)
 	}
 }

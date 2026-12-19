@@ -25,6 +25,7 @@ import (
 	"qmemory/internal/extract"
 	"qmemory/internal/ingest"
 	"qmemory/internal/mcp"
+	"qmemory/internal/setup"
 	"qmemory/internal/store"
 	"qmemory/internal/telemetry"
 )
@@ -59,6 +60,8 @@ func main() {
 		err = runRetry(ctx, args)
 	case "gc":
 		err = runGC(args)
+	case "init":
+		err = runInit(args)
 	case "index":
 		err = runIndex(args)
 	case "sync":
@@ -1377,10 +1380,67 @@ func runGCTo(args []string, out io.Writer) error {
 	return nil
 }
 
+func runInit(args []string) error {
+	return runInitTo(args, os.Stdout)
+}
+
+func runInitTo(args []string, out io.Writer) error {
+	fs := flag.NewFlagSet("init", flag.ContinueOnError)
+	apply := fs.Bool("apply", false, "Write detected client configs (with .qmemory.bak backup); defaults to read-only dry-run")
+	clientFlag := fs.String("client", "all", "Comma-separated clients to inspect/configure (all|claude|codex|cursor)")
+	binFlag := fs.String("bin", "", "Explicit qmemory binary path to write into client configs")
+	homeFlag := fs.String("home", "", "Optional home directory override (defaults to user home)")
+	jsonOut := fs.Bool("json", false, "Output structured JSON")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	bin := strings.TrimSpace(*binFlag)
+	if bin == "" {
+		if exe, err := os.Executable(); err == nil && exe != "" {
+			bin = exe
+		} else {
+			bin = "qmemory"
+		}
+	}
+
+	res, err := setup.Run(setup.Options{
+		HomeDir:    strings.TrimSpace(*homeFlag),
+		BinaryPath: bin,
+		Clients:    []string{*clientFlag},
+		Apply:      *apply,
+	})
+	if err != nil {
+		return err
+	}
+	if *jsonOut {
+		b, _ := json.MarshalIndent(res, "", "  ")
+		_, err = fmt.Fprintln(out, string(b))
+		return err
+	}
+	mode := "只读预览（加 --apply 才会写入并自动备份）"
+	if res.Apply {
+		mode = "已执行写入"
+	}
+	fmt.Fprintf(out, "=== QMemory 客户端一键接入（%s）===\n", mode)
+	fmt.Fprintf(out, "  Binary: %s\n\n", res.BinaryPath)
+	for _, r := range res.Results {
+		fmt.Fprintf(out, "  - %-8s [%s] %s\n", r.Client, r.Status, r.ConfigPath)
+		if r.Detail != "" {
+			fmt.Fprintf(out, "             %s\n", r.Detail)
+		}
+		if r.BackupPath != "" {
+			fmt.Fprintf(out, "             backup: %s\n", r.BackupPath)
+		}
+	}
+	return nil
+}
+
 func printUsage() {
-	fmt.Fprintln(os.Stderr, `qmemory v0.4 - Local-first Markdown + SQLite FTS5 Knowledge Base
+	fmt.Fprintln(os.Stderr, `qmemory v0.5 - Local-first Markdown + SQLite FTS5 Knowledge Base
 
 Commands:
+  qmemory init     [--client all|claude|codex|cursor] [--apply] [--bin <path>] [--json]
   qmemory backfill [--project <slug>] [--limit <n>] [--file <jsonl>] [--dry-run]
   qmemory retry    [--project <slug>] [--limit <n>] [--dry-run] [--vault <dir>]
   qmemory gc       [--project <slug>] [--stale-days 14] [--promote <id> --maturity confirmed | --quarantine <id>] [--json] [--vault <dir>]

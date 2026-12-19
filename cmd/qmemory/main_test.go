@@ -467,3 +467,24 @@ func TestGCPlanPromoteQuarantineAndReportHTML(t *testing.T) {
 		t.Fatalf("dashboard html missing expected content")
 	}
 }
+
+func TestRunInitDryRunAndApply(t *testing.T) {
+	home := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(home, ".codex"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	var dryBuf bytes.Buffer
+	if err := runInitTo([]string{"--home", home, "--client", "codex", "--bin", "/usr/local/bin/qmemory"}, &dryBuf); err != nil {
+		t.Fatalf("runInit dry-run: %v", err)
+	}
+	if !strings.Contains(dryBuf.String(), "would_configure") {
+		t.Fatalf("expected would_configure in dry-run output:\n%s", dryBuf.String())
+	}
+	var applyBuf bytes.Buffer
+	if err := runInitTo([]string{"--home", home, "--client", "codex", "--bin", "/usr/local/bin/qmemory", "--apply"}, &applyBuf); err != nil {
+		t.Fatalf("runInit apply: %v", err)
+	}
+	if !strings.Contains(applyBuf.String(), "configured") {
+		t.Fatalf("expected configured in apply output:\n%s", applyBuf.String())
+	}
+}
