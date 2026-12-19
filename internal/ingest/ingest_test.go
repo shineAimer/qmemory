@@ -85,19 +85,48 @@ func TestTranslateHostPath(t *testing.T) {
 	}
 }
 
+func TestResolveProjectIgnoreDirs(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	t.Setenv("QMEMORY_CONFIG", path)
+	t.Setenv("QMEMORY_IGNORE_DIRS", "")
+	if _, _, skip := ResolveProject("/home/demo/build-1"); skip {
+		t.Fatal("unexpected default exclusion")
+	}
+	clean, _ := Redact(`{"ignore_dirs":["cache", " BUILD-* ", ""]}`)
+	if err := os.WriteFile(path, []byte(clean), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("QMEMORY_IGNORE_DIRS", " tmpdir, ,scratch-*,")
+	for _, tc := range []struct {
+		path string
+		skip bool
+	}{
+		{"/home/demo/cache/sub", true},
+		{"/home/demo/build-1", true},
+		{`C:\Users\demo\TMPDIR\repo`, true},
+		{"/home/demo/Scratch-xyz/sub", true},
+		{"/home/demo/cache2", false},
+		{"/home/demo/tmpdir2", false},
+		{"/home/demo/custom-scratch-1", false},
+	} {
+		if _, _, got := ResolveProject(tc.path); got != tc.skip {
+			t.Errorf("ResolveProject(%q) skip=%v", tc.path, got)
+		}
+	}
+}
+
 func TestResolveProject(t *testing.T) {
+	t.Setenv("QMEMORY_CONFIG", filepath.Join(t.TempDir(), "missing.json"))
+	t.Setenv("QMEMORY_IGNORE_DIRS", "")
 	for _, tt := range []struct {
 		path, slug, root string
 		skip             bool
 	}{
-		{`\\wsl.localhost\Ubuntu-24.04\home\ubuntu\demo\.worktrees\fix`, "demo", "/home/ubuntu/demo", false},
-		{`\\?\unc\wsl$\Ubuntu\home\ubuntu\demo`, "demo", "/home/ubuntu/demo", false},
+		{`\\wsl.localhost\Ubuntu-24.04\home\demo\demo\.worktrees\fix`, "demo", "/home/demo/demo", false},
+		{`\\?\unc\wsl$\Ubuntu\home\demo\demo`, "demo", "/home/demo/demo", false},
 		{`C:\Users\u\Documents\Codex\draft`, "personal", "/mnt/c/Users/u/Documents/Codex", false},
 		{"/home/u/.t3/scratch/session", "personal", "/home/u/.t3/scratch", false},
-		{"/home/u/shrimp-pilot/nested", "", "/home/u/shrimp-pilot/nested", true},
-		{"/home/u/venue-eval-test", "", "/home/u/venue-eval-test", true},
-		{"/home/u/t3-rd-check", "", "/home/u/t3-rd-check", true},
-		{"/home/ubuntu", "personal", "/home/ubuntu", false},
+		{"/home/demo", "personal", "/home/demo", false},
 		{`C:\Users\demo`, "personal", "/mnt/c/Users/demo", false},
 		{"/home/u/.t3/worktrees/acme-app/wt-1", "acme-app", "/home/u/.t3/worktrees/acme-app", false},
 		{"/mnt/c/windows/system32", "personal", "/mnt/c/windows/system32", false},
@@ -201,12 +230,12 @@ func TestIsScratchPath(t *testing.T) {
 		raw  string
 		want bool
 	}{
-		{"/home/ubuntu/.t3/scratch/2026-12-17-x-orca-abc", true},
-		{"/home/ubuntu/.t3/scratch", true},
-		{`\\wsl.localhost\Ubuntu-24.04\home\ubuntu\.t3\scratch\session-1`, true},
+		{"/home/demo/.t3/scratch/2026-12-17-x-orca-abc", true},
+		{"/home/demo/.t3/scratch", true},
+		{`\\wsl.localhost\Ubuntu-24.04\home\demo\.t3\scratch\session-1`, true},
 		{`C:\Users\demo\.t3\scratch\session-2`, true},
 		{"/home/demo/projects/acme-app", false},
-		{"/home/ubuntu/.t3/worktrees/qmemory/wt-1", false},
+		{"/home/demo/.t3/worktrees/qmemory/wt-1", false},
 		{"", false},
 	} {
 		if got := IsScratchPath(tt.raw); got != tt.want {

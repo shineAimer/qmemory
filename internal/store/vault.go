@@ -501,14 +501,26 @@ CREATE VIRTUAL TABLE chunks_fts USING fts5(
 		return 0, err
 	}
 
+	// Release IDs of vanished paths before inserting replacements in this
+	// transaction. A move can change projects, and scoped inserts must still
+	// reject IDs owned by any other live card.
 	seenRel := make(map[string]bool, len(found))
-	liveIDs := make(map[string]bool, len(found))
-	changed := 0
-
 	for _, f := range found {
 		seenRel[f.relPath] = true
+	}
+	changed := 0
+	for rel, ex := range existing {
+		if !seenRel[rel] {
+			if err := deleteCardByIDTx(tx, ex.id); err != nil {
+				return 0, err
+			}
+			touchedProjects[ex.project] = true
+			changed++
+		}
+	}
+
+	for _, f := range found {
 		if ex, ok := existing[f.relPath]; ok && ex.mtimeNS == f.mtimeNS && ex.size == f.size {
-			liveIDs[ex.id] = true
 			continue
 		}
 		rawBytes, readErr := os.ReadFile(f.absPath)
@@ -520,7 +532,6 @@ CREATE VIRTUAL TABLE chunks_fts USING fts5(
 		hashHex := hex.EncodeToString(sum[:])
 
 		if ex, ok := existing[f.relPath]; ok && ex.sha256 == hashHex {
-			liveIDs[ex.id] = true
 			if _, execErr := tx.Exec(`UPDATE cards SET mtime_ns = ?, file_size = ? WHERE rel_path = ?`, f.mtimeNS, f.size, f.relPath); execErr != nil {
 				err = execErr
 				return 0, err
@@ -543,23 +554,8 @@ CREATE VIRTUAL TABLE chunks_fts USING fts5(
 			err = upsertErr
 			return 0, err
 		}
-		liveIDs[card.ID] = true
 		touchedProjects[f.project] = true
 		changed++
-	}
-
-	// Remove deleted files from index (do NOT delete IDs that moved to archive/ in this same pass!)
-	for rel, ex := range existing {
-		if !seenRel[rel] {
-			if !liveIDs[ex.id] {
-				if delErr := deleteCardByIDTx(tx, ex.id); delErr != nil {
-					err = delErr
-					return 0, err
-				}
-			}
-			touchedProjects[ex.project] = true
-			changed++
-		}
 	}
 
 	if err = tx.Commit(); err != nil {
@@ -869,7 +865,7 @@ func (v *Vault) PromoteCard(cardID string, targetMaturity CardMaturity, now time
 		now = time.Now()
 	}
 	updated := now.UTC().Format(time.RFC3339)
-	md, _ := ingest.Redact(promotedMarkdown(raw, targetMaturity, updated))
+	md, _ := ingest.Redact(editedMarkdown(raw, "maturity", string(targetMaturity), updated))
 	if err := writeFileAtomic(card.FilePath, []byte(md), 0600); err != nil {
 		return nil, err
 	}
@@ -879,6 +875,143 @@ func (v *Vault) PromoteCard(cardID string, targetMaturity CardMaturity, now time
 	result := ParseCardMarkdown(md, cardID, card.Project)
 	result.Project, result.FilePath, result.LastAction = card.Project, card.FilePath, "promoted"
 	return result, nil
+}
+
+// MoveCard relocates one active card by exact ID while preserving manual edits.
+func (v *Vault) MoveCard(cardID, targetProject string, now time.Time) (*Card, error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if err := v.lockProcess(); err != nil {
+		return nil, err
+	}
+	defer v.unlockProcess()
+
+	card, raw, err := v.cardForUpdateLocked(cardID)
+	if err != nil {
+		return nil, err
+	}
+	if card.Status != StatusActive {
+		return nil, errors.New("cannot move a superseded card")
+	}
+	if isProfileTopic(card.TopicKey) {
+		return nil, errors.New("cannot move a profile card")
+	}
+	target := SanitizeProjectSlug(targetProject)
+	if target != strings.ToLower(strings.TrimSpace(targetProject)) {
+		return nil, errors.New("invalid target project")
+	}
+	if target == card.Project {
+		return nil, errors.New("card is already in the target project")
+	}
+
+	// safeJoinLocked verifies existing source files. For a new destination,
+	// create one directory at a time and reject symlinks at every level.
+	base := v.projectBaseDir(target)
+	dir := filepath.Join(base, "cards")
+	for _, path := range []string{filepath.Dir(base), base, dir} {
+		if err := os.Mkdir(path, 0700); err != nil && !os.IsExist(err) {
+			return nil, err
+		}
+		info, err := os.Lstat(path)
+		if err != nil {
+			return nil, err
+		}
+		if !info.IsDir() {
+			return nil, ErrAccessDenied
+		}
+	}
+	dest := filepath.Join(dir, filepath.Base(card.FilePath))
+	if _, err := os.Lstat(dest); err == nil {
+		return nil, os.ErrExist
+	} else if !os.IsNotExist(err) {
+		return nil, err
+	}
+	// Detect a manually added duplicate ID under a different filename first.
+	if _, err := v.syncProjectsNoFlock(target); err != nil {
+		return nil, err
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	md, _ := ingest.Redact(editedMarkdown(raw, "project", target, now.UTC().Format(time.RFC3339)))
+	if err := writeFileAtomic(dest, []byte(md), 0600); err != nil {
+		return nil, err
+	}
+	if err := os.Remove(card.FilePath); err != nil {
+		return nil, errors.Join(err, os.Remove(dest))
+	}
+	if _, err := v.syncProjectsNoFlock(card.Project, target); err != nil {
+		return nil, err
+	}
+	result := ParseCardMarkdown(md, cardID, target)
+	result.FilePath, result.LastAction = dest, "moved"
+	return result, nil
+}
+
+// FixSelfSupersededLinks clears self-references in active and archived cards.
+// An empty project includes all projects.
+func (v *Vault) FixSelfSupersededLinks(project string, now time.Time) (fixed []string, err error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if err := v.lockProcess(); err != nil {
+		return nil, err
+	}
+	defer v.unlockProcess()
+
+	if strings.TrimSpace(project) == "" {
+		_, err = v.syncNoFlock()
+	} else {
+		_, err = v.syncProjectsNoFlock(project)
+	}
+	if err != nil {
+		return nil, err
+	}
+	cards, err := v.listCardsLocked(project, false)
+	if err != nil {
+		return nil, err
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	updated := now.UTC().Format(time.RFC3339)
+	var touched []string
+	// Reconcile completed writes even if a later card cannot be repaired.
+	defer func() {
+		if len(touched) > 0 {
+			_, syncErr := v.syncProjectsNoFlock(touched...)
+			err = errors.Join(err, syncErr)
+		}
+	}()
+	for _, c := range cards {
+		if c.Supersedes == "" || c.Supersedes != c.ID {
+			continue
+		}
+		rel, err := filepath.Rel(v.root, c.FilePath)
+		if err != nil {
+			return fixed, err
+		}
+		path, err := v.safeJoinLocked(rel)
+		if err != nil {
+			return fixed, err
+		}
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			return fixed, err
+		}
+		fallback := strings.TrimSuffix(filepath.Base(path), filepath.Ext(path))
+		card := ParseCardMarkdown(string(raw), fallback, c.Project)
+		if card.ID != c.ID || card.Supersedes != c.ID {
+			return fixed, ErrNotFound
+		}
+		md, _ := ingest.Redact(editedMarkdown(string(raw), "supersedes", "", updated))
+		if err := writeFileAtomic(path, []byte(md), 0600); err != nil {
+			return fixed, err
+		}
+		fixed = append(fixed, c.ID)
+		touched = append(touched, c.Project)
+	}
+	sort.Strings(fixed)
+	return fixed, nil
 }
 
 // QuarantineCard moves the Markdown outside the indexed directories without

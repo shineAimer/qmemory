@@ -1,8 +1,11 @@
 package ingest
 
 import (
+	"os"
 	"path"
 	"strings"
+
+	"qmemory/internal/config"
 )
 
 func cleanWithinRoot(rel string) (string, bool) {
@@ -65,6 +68,19 @@ func ResolveProject(cwd string) (slug string, canonicalRoot string, skip bool) {
 		return "", root, true
 	}
 	lower := strings.ToLower(root)
+	patterns := append(config.Load().IgnoreDirs, strings.Split(os.Getenv("QMEMORY_IGNORE_DIRS"), ",")...)
+	for _, pattern := range patterns {
+		pattern = strings.ToLower(strings.TrimSpace(pattern))
+		if pattern == "" {
+			continue
+		}
+		name, prefix := strings.CutSuffix(pattern, "*")
+		for component := range strings.SplitSeq(lower, "/") {
+			if component != "" && (component == name || prefix && strings.HasPrefix(component, name)) {
+				return "", root, true
+			}
+		}
+	}
 	if lower == "/mnt/c/windows" ||
 		strings.HasPrefix(lower, "/mnt/c/windows/") ||
 		strings.Contains(lower+"/", "/appdata/local/programs/") ||
@@ -72,12 +88,6 @@ func ResolveProject(cwd string) (slug string, canonicalRoot string, skip bool) {
 		strings.Contains(lower+"/", "/program files (x86)/") ||
 		strings.Contains(lower+"/", "/windowsapps/") {
 		return "personal", root, false
-	}
-	for _, component := range strings.Split(lower, "/") {
-		if component == "shrimp-pilot" || strings.HasPrefix(component, "venue-eval-") ||
-			component == "t3-rd-check" || component == "t3-upgrade-workflow-check" || component == "t3-team" {
-			return "", root, true
-		}
 	}
 	if lower == "/tmp" || strings.HasPrefix(lower, "/tmp/") {
 		return "", root, true

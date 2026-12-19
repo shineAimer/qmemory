@@ -94,17 +94,35 @@ qmemory init --apply
 
 ---
 
-## 环境变量配置
+## 环境变量与本地配置文件
+
+优先级：`QMEMORY_LLM_*` 环境变量 > `~/.local/share/qmemory/config.json`（可用 `QMEMORY_CONFIG` 指定路径）> 云厂商标准环境变量（`DEEPSEEK_API_KEY` / `OPENAI_API_KEY` / `ANTHROPIC_API_KEY`）。
 
 | 变量名 | 说明 | 默认值 |
 |---|---|---|
 | `QMEMORY_HOME` | 知识库存储根目录 | `~/.local/share/qmemory/vault` |
-| `DEEPSEEK_API_KEY` | DeepSeek 官方 OpenAI 兼容 API Key（设置后自动走 `https://api.deepseek.com/v1`） | 空 |
-| `QMEMORY_LLM_PROTOCOL` | 提炼接口协议：`openai` 或 `anthropic` | 自动识别 |
-| `QMEMORY_LLM_BASE_URL` | 自定义 OpenAI / Anthropic 兼容网关地址 | `http://127.0.0.1:3425` |
+| `QMEMORY_CONFIG` | 本地 JSON 配置文件路径 | `~/.local/share/qmemory/config.json` |
+| `DEEPSEEK_API_KEY` | DeepSeek 官方 OpenAI 兼容 API Key（自动走 `https://api.deepseek.com/v1`） | 空 |
+| `OPENAI_API_KEY` | OpenAI 官方 API Key（自动走 `https://api.openai.com/v1`） | 空 |
+| `ANTHROPIC_API_KEY` | Anthropic 官方 API Key（自动走 `https://api.anthropic.com`） | 空 |
+| `QMEMORY_LLM_PROTOCOL` | 自定义提炼接口协议：`openai` 或 `anthropic` | 自动识别 |
+| `QMEMORY_LLM_BASE_URL` | 自定义 OpenAI / Anthropic 兼容网关地址 | 空 |
 | `QMEMORY_LLM_API_KEY` | 自定义网关凭证 | 空 |
-| `QMEMORY_LLM_MODEL` | 日常低成本主提炼模型 | `deepseek/deepseek-flash` |
+| `QMEMORY_LLM_MODEL` | 日常低成本主提炼模型 | 按厂商自动选择 |
 | `QMEMORY_MERGE_MODEL` | 强模型兜底（仅在畸形 JSON 解析失败或 `supersede` 替代复核时自动升档） | 空（单模型模式） |
+| `QMEMORY_IGNORE_DIRS` | 额外忽略的临时目录名（逗号分隔，支持末尾 `*` 前缀通配） | 空 |
+
+`~/.local/share/qmemory/config.json` 示例（可选，用于持久化本地网关与忽略目录）：
+
+```json
+{
+  "llm_protocol": "openai",
+  "llm_base_url": "https://api.deepseek.com/v1",
+  "llm_model": "deepseek-chat",
+  "merge_model": "deepseek-reasoner",
+  "ignore_dirs": ["scratch-eval-*", "sandbox-tmp"]
+}
+```
 
 ---
 
@@ -123,10 +141,11 @@ qmemory backfill --project acme-app --limit 30
 qmemory retry --dry-run
 qmemory retry --project acme-app --limit 20
 
-# 4. 卡片生命周期治理（默认只读预览，按 ID 晋升或可逆隔离超期草稿）
+# 4. 卡片生命周期治理（只读预览超期草稿与进度流水账、晋升、隔离或跨项目迁卡）
 qmemory gc
 qmemory gc --promote <CARD_ID> --maturity confirmed
 qmemory gc --quarantine <CARD_ID>
+qmemory move <CARD_ID> --to <target-project>
 
 # 5. 手工编辑或删除 Markdown 文件后同步/重建 FTS5 索引与 INDEX.md
 qmemory sync
@@ -136,9 +155,10 @@ qmemory sync --rebuild
 qmemory search --cwd /workspace/acme-app "支付规则"
 qmemory read --cwd /workspace/acme-app --history <CARD_ID>
 
-# 7. 查看知识库全局统计、健康体检报告与零依赖离线 HTML 知识看板
+# 7. 查看知识库统计、健康体检、修复自引用断链与生成零依赖离线 HTML 知识看板
 qmemory status
 qmemory report --days 7
+qmemory doctor --fix-links
 qmemory report --days 7 --cwd /workspace/acme-app --json
 qmemory report --days 7 --html --out /tmp/qmemory-dashboard.html
 

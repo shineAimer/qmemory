@@ -177,19 +177,7 @@ func TestGovernanceLockContention(t *testing.T) {
 	defer a.unlockProcess()
 	results := make(chan error, 2)
 	go func() { _, err := b.QuarantineCard(card.ID, now); results <- err }()
-	// Verify b is in its critical section while a holds the process lock,
-	// then prove contention on the same file descriptor with nonblocking flock.
-	deadline := time.Now().Add(3 * time.Second)
-	for b.mu.TryLock() {
-		b.mu.Unlock()
-		if time.Now().After(deadline) {
-			t.Fatal("quarantine did not start")
-		}
-		runtime.Gosched()
-	}
-	if err := syscall.Flock(int(b.lockFile.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); !errors.Is(err, syscall.EWOULDBLOCK) {
-		t.Fatalf("expected contention: %v", err)
-	}
+	assertVaultContended(t, b)
 	ref := writeManualCard(t, a, "new", "---\nid: new\nsupersedes: target\n---\n# 仍在引用")
 	a.unlockProcess()
 	if err := <-results; err == nil || !strings.Contains(err.Error(), "supersedes") {
@@ -213,5 +201,200 @@ func TestGovernanceLockContention(t *testing.T) {
 	}
 	if successes != 1 {
 		t.Fatalf("quarantined %d times", successes)
+	}
+}
+
+func TestMoveCardExactAndRefreshBothProjects(t *testing.T) {
+	v := testVaultAt(t, t.TempDir())
+	now := time.Date(2026, 12, 19, 1, 2, 3, 0, time.UTC)
+	const body = "---\r\n# 同一标题\r\n\r\n## 自定义章节\r\nproject: original\r\n  保留空白  \r\n"
+	const head = "---\r\nproject: personal\r\ntopic_key: demo\r\ncustom: keep\r\nupdated_at: old\r\n"
+	src := writeManualCard(t, v, "manual", head+"id: first\r\n"+body)
+	sibling := writeManualCard(t, v, "second", head+body)
+	if _, err := v.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.MoveCard("fir", "other", now); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("partial ID accepted: %v", err)
+	}
+	got, err := v.MoveCard("first", "other", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dest := filepath.Join(v.projectBaseDir("other"), "cards", "manual.md")
+	if got.FilePath != dest || got.ID != "first" || got.Project != "other" || got.UpdatedAt != now.Format(time.RFC3339) || got.Status != StatusActive {
+		t.Fatalf("moved %+v", got)
+	}
+	if _, err := os.Stat(src); !os.IsNotExist(err) || readMarkdown(t, sibling) != head+body {
+		t.Fatalf("source state incorrect: %v", err)
+	}
+	raw := readMarkdown(t, dest)
+	if !strings.HasSuffix(raw, body) || !strings.Contains(raw, "custom: keep\r\n") || strings.Contains(raw, "project: personal") || !strings.Contains(raw, "project: other\r\n") {
+		t.Fatalf("manual edit lost %q", raw)
+	}
+	for _, project := range []string{"personal", "other"} {
+		idx := v.ReadProjectIndexFast(project)
+		if strings.Contains(idx, "[first]") != (project == "other") || strings.Contains(idx, "[second]") != (project == "personal") {
+			t.Fatal(idx)
+		}
+		cards, err := v.ListCardsSnapshot(project)
+		if err != nil || len(cards) != 1 || (cards[0].ID == "first") != (project == "other") {
+			t.Fatalf("snapshot %s: %+v %v", project, cards, err)
+		}
+	}
+	if _, err := v.MoveCard("first", "personal", now); err != nil {
+		t.Fatal(err)
+	}
+	if changed, err := v.Sync(); err != nil || changed != 0 {
+		t.Fatalf("unreconciled changes=%d err=%v", changed, err)
+	}
+}
+
+func TestMoveCardGuards(t *testing.T) {
+	v := testVaultAt(t, t.TempDir())
+	now := time.Now()
+	old := seedStoreCard(t, v, Card{ID: "old", Project: "app", TopicKey: "demo", Title: "旧方案"}, now)
+	active, err := v.UpsertCard(Card{ID: "active", Project: "app", TopicKey: old.TopicKey, Title: "新方案"}, true, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	profile := seedStoreCard(t, v, Card{ID: "profile-id", Project: "personal", TopicKey: "/PROFILE/style", Title: "偏好"}, now)
+	before := readMarkdown(t, active.FilePath)
+	for _, tc := range []struct{ id, target string }{
+		{old.ID, "personal"}, {profile.ID, "app"}, {active.ID, "APP"}, {active.ID, ""}, {active.ID, "../outside"},
+	} {
+		if _, err := v.MoveCard(tc.id, tc.target, now); err == nil {
+			t.Errorf("accepted move of %q to %q", tc.id, tc.target)
+		}
+	}
+	conflict := writeManualCard(t, v, strings.TrimSuffix(filepath.Base(active.FilePath), ".md"), "# 保留现有文件")
+	if _, err := v.MoveCard(active.ID, "personal", now); !errors.Is(err, os.ErrExist) || readMarkdown(t, conflict) != "# 保留现有文件" {
+		t.Fatalf("destination conflict: %v", err)
+	}
+	if err := os.Remove(conflict); err != nil {
+		t.Fatal(err)
+	}
+	duplicate := writeManualCard(t, v, "duplicate", "---\nid: active\n---\n# 另一张卡")
+	if _, err := v.MoveCard(active.ID, "personal", now); err == nil {
+		t.Fatal("allowed duplicate ID in target")
+	}
+	if err := os.Remove(duplicate); err != nil {
+		t.Fatal(err)
+	}
+	external := t.TempDir()
+	if err := os.Symlink(external, v.projectBaseDir("link")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.MoveCard(active.ID, "link", now); !errors.Is(err, ErrAccessDenied) {
+		t.Fatalf("symlink target: %v", err)
+	}
+	if entries, err := os.ReadDir(external); err != nil || len(entries) != 0 || readMarkdown(t, active.FilePath) != before {
+		t.Fatalf("unexpected writes: %v %v", entries, err)
+	}
+}
+
+func TestFixSelfSupersededLinks(t *testing.T) {
+	v := testVaultAt(t, t.TempDir())
+	now := time.Now().UTC()
+	other := seedStoreCard(t, v, Card{ID: "other", Project: "app", Title: "外部规则", Supersedes: "other"}, now)
+	otherBefore := readMarkdown(t, other.FilePath)
+	const body = "---\r\n# 手工卡\r\n## 自定义章节\r\nsupersedes: first\r\n"
+	active := writeManualCard(t, v, "first", "---\r\nsupersedes: first\r\ncustom: keep\r\n"+body)
+	arch := writeManualCard(t, v, "history", "---\nid: old\nsupersedes: 'old'\nsuperseded_by: next\n---\n# 旧规则\n")
+	archive := filepath.Join(v.projectBaseDir("personal"), "archive", filepath.Base(arch))
+	if err := os.Rename(arch, archive); err != nil {
+		t.Fatal(err)
+	}
+	valid := writeManualCard(t, v, "next", "---\nsupersedes: old\n---\n# 新规则")
+	before := readMarkdown(t, valid)
+	fixed, err := v.FixSelfSupersededLinks("personal", now)
+	if err != nil || strings.Join(fixed, ",") != "first,old" {
+		t.Fatalf("fixed=%v err=%v", fixed, err)
+	}
+	if raw := readMarkdown(t, active); !strings.HasSuffix(raw, body) || !strings.Contains(raw, "custom: keep\r\n") || ParseCardMarkdown(raw, "first", "personal").Supersedes != "" {
+		t.Fatalf("active card: %q", raw)
+	}
+	if readMarkdown(t, other.FilePath) != otherBefore || readMarkdown(t, valid) != before {
+		t.Fatal("unrelated card changed")
+	}
+	cards, err := v.ListCardsSnapshot("personal")
+	if err != nil || len(cards) != 3 {
+		t.Fatalf("cards=%v err=%v", cards, err)
+	}
+	for _, c := range cards {
+		if c.ID == c.Supersedes || (c.ID == "old" && (c.Status != StatusSuperseded || c.SupersededBy != "next" || c.FilePath != archive)) {
+			t.Fatalf("broken indexed history: %+v", c)
+		}
+	}
+	fixed, err = v.FixSelfSupersededLinks("", now)
+	if err != nil || strings.Join(fixed, ",") != "other" {
+		t.Fatalf("global fixed=%v err=%v", fixed, err)
+	}
+	if fixed, err := v.FixSelfSupersededLinks("", now.Add(time.Hour)); err != nil || len(fixed) != 0 {
+		t.Fatalf("repeat fixed=%v err=%v", fixed, err)
+	}
+	if plan, err := v.PlanGC("", 14, now); err != nil || len(plan.BrokenLinks) != 0 {
+		t.Fatalf("plan=%+v err=%v", plan, err)
+	}
+}
+
+func assertVaultContended(t *testing.T, b *Vault) {
+	t.Helper()
+	// Verify b is in its critical section while a holds the process lock,
+	// then prove contention on the same file descriptor with nonblocking flock.
+	deadline := time.Now().Add(3 * time.Second)
+	for b.mu.TryLock() {
+		b.mu.Unlock()
+		if time.Now().After(deadline) {
+			t.Fatal("vault operation did not start")
+		}
+		runtime.Gosched()
+	}
+	if err := syscall.Flock(int(b.lockFile.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); !errors.Is(err, syscall.EWOULDBLOCK) {
+		t.Fatalf("expected contention: %v", err)
+	}
+}
+
+func TestMoveAndRepairRecheckAfterLockContention(t *testing.T) {
+	dir := t.TempDir()
+	a, b := testVaultAt(t, dir), testVaultAt(t, dir)
+	now := time.Now()
+	path := writeManualCard(t, a, "target", "---\ntopic_key: demo\n---\n# 手工卡")
+	if _, err := a.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.lockProcess(); err != nil {
+		t.Fatal(err)
+	}
+	defer a.unlockProcess()
+	moved := make(chan error, 1)
+	go func() {
+		_, err := b.MoveCard("target", "app", now)
+		moved <- err
+	}()
+	assertVaultContended(t, b)
+	writeManualCard(t, a, "target", "---\ntopic_key: profile/manual\n---\n# 手工卡")
+	a.unlockProcess()
+	if err := <-moved; err == nil || !strings.Contains(err.Error(), "profile") {
+		t.Fatalf("missed profile edit: %v", err)
+	}
+
+	if err := a.lockProcess(); err != nil {
+		t.Fatal(err)
+	}
+	type repairResult struct {
+		ids []string
+		err error
+	}
+	repaired := make(chan repairResult, 1)
+	go func() {
+		ids, err := b.FixSelfSupersededLinks("personal", now)
+		repaired <- repairResult{ids, err}
+	}()
+	assertVaultContended(t, b)
+	writeManualCard(t, a, "target", "---\ntopic_key: demo\nsupersedes: target\n---\n# 手工卡")
+	a.unlockProcess()
+	if got := <-repaired; got.err != nil || strings.Join(got.ids, ",") != "target" || strings.Contains(readMarkdown(t, path), "supersedes:") {
+		t.Fatalf("missed self link: %+v", got)
 	}
 }

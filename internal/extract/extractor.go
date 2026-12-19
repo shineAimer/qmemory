@@ -2,6 +2,7 @@ package extract
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -17,6 +18,7 @@ import (
 	"time"
 	"unicode"
 
+	"qmemory/internal/config"
 	"qmemory/internal/ingest"
 	"qmemory/internal/store"
 )
@@ -32,55 +34,51 @@ type Config struct {
 	RetryBackoff time.Duration
 }
 
-// ConfigFromEnv loads extraction config, defaulting to the local Magpie DeepSeek Flash gateway (127.0.0.1:3425)
-// or official DeepSeek OpenAI API if DEEPSEEK_API_KEY is set.
+// ErrLLMNotConfigured is returned before making a request without a usable endpoint or key.
+var ErrLLMNotConfigured = errors.New("LLM 未配置，请设置 DEEPSEEK_API_KEY、OPENAI_API_KEY、ANTHROPIC_API_KEY 之一，或配置 ~/.local/share/qmemory/config.json")
+
+// ConfigFromEnv prefers explicit environment settings, then local settings,
+// then the first available provider's defaults.
 func ConfigFromEnv() Config {
-	proto := strings.ToLower(strings.TrimSpace(os.Getenv("QMEMORY_LLM_PROTOCOL")))
-	base := strings.TrimSpace(os.Getenv("QMEMORY_LLM_BASE_URL"))
-	key := strings.TrimSpace(os.Getenv("QMEMORY_LLM_API_KEY"))
-	model := strings.TrimSpace(os.Getenv("QMEMORY_LLM_MODEL"))
-	mergeModel := strings.TrimSpace(os.Getenv("QMEMORY_MERGE_MODEL"))
-
-	if key == "" {
-		key = strings.TrimSpace(os.Getenv("DEEPSEEK_API_KEY"))
-		if key != "" && base == "" && proto == "" {
-			proto = "openai"
-			base = "https://api.deepseek.com/v1"
-			if model == "" {
-				model = "deepseek-chat"
-			}
-		}
+	file := config.Load()
+	setting := func(name, fallback string) string {
+		return cmp.Or(strings.TrimSpace(os.Getenv(name)), strings.TrimSpace(fallback))
 	}
-
-	if base == "" {
-		base = "http://127.0.0.1:3425"
-	}
-	if proto == "" {
-		if strings.Contains(base, "127.0.0.1:3425") || strings.Contains(base, "anthropic") {
-			proto = "anthropic"
-		} else {
-			proto = "openai"
-		}
-	}
-	if key == "" {
-		key = "magpie"
-	}
-	if model == "" {
-		if proto == "anthropic" {
-			model = "deepseek/deepseek-flash"
-		} else {
-			model = "deepseek-flash"
-		}
-	}
-
-	return Config{
-		Protocol:   proto,
-		BaseURL:    strings.TrimRight(base, "/"),
-		APIKey:     key,
-		Model:      model,
-		MergeModel: mergeModel,
+	cfg := Config{
+		Protocol:   strings.ToLower(setting("QMEMORY_LLM_PROTOCOL", file.LLMProtocol)),
+		BaseURL:    strings.TrimRight(setting("QMEMORY_LLM_BASE_URL", file.LLMBaseURL), "/"),
+		APIKey:     setting("QMEMORY_LLM_API_KEY", file.LLMAPIKey),
+		Model:      setting("QMEMORY_LLM_MODEL", file.LLMModel),
+		MergeModel: setting("QMEMORY_MERGE_MODEL", file.MergeModel),
 		Timeout:    90 * time.Second,
 	}
+	for _, provider := range []struct{ env, protocol, base, model string }{
+		{"DEEPSEEK_API_KEY", "openai", "https://api.deepseek.com/v1", "deepseek-chat"},
+		{"OPENAI_API_KEY", "openai", "https://api.openai.com/v1", "gpt-4o-mini"},
+		{"ANTHROPIC_API_KEY", "anthropic", "https://api.anthropic.com", "claude-haiku-4-5"},
+	} {
+		// Never forward a provider key to a custom endpoint.
+		key := strings.TrimSpace(os.Getenv(provider.env))
+		if (cfg.BaseURL == "" && key == "") || (cfg.BaseURL != "" && cfg.BaseURL != provider.base) {
+			continue
+		}
+		cfg.BaseURL = provider.base
+		cfg.APIKey = cmp.Or(cfg.APIKey, key)
+		cfg.Protocol = cmp.Or(cfg.Protocol, provider.protocol)
+		cfg.Model = cmp.Or(cfg.Model, provider.model)
+		break
+	}
+	if cfg.Protocol == "" {
+		cfg.Protocol = "openai"
+		if strings.Contains(strings.ToLower(cfg.BaseURL), "anthropic") {
+			cfg.Protocol = "anthropic"
+		}
+	}
+	return cfg
+}
+
+func isLoopback(host string) bool {
+	return strings.EqualFold(host, "localhost") || net.ParseIP(host).IsLoopback()
 }
 
 // ExtractedItem is a single validated knowledge item produced by the 4-question prompt.
@@ -130,7 +128,7 @@ func NewExtractor(cfg Config) *Extractor {
 	tr := &http.Transport{
 		Proxy: func(req *http.Request) (*url.URL, error) {
 			host := req.URL.Hostname()
-			if host == "127.0.0.1" || host == "localhost" || host == "::1" {
+			if isLoopback(host) {
 				return nil, nil
 			}
 			return http.ProxyFromEnvironment(req)
@@ -464,6 +462,11 @@ func (e *Extractor) waitRetry(ctx context.Context) error {
 }
 
 func (e *Extractor) callLLM(ctx context.Context, model, sysPrompt, userPrompt string) (string, error) {
+	u, err := url.Parse(e.cfg.BaseURL)
+	if err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") ||
+		(!isLoopback(u.Hostname()) && strings.TrimSpace(e.cfg.APIKey) == "") {
+		return "", ErrLLMNotConfigured
+	}
 	do := e.callOpenAI
 	if e.cfg.Protocol == "anthropic" {
 		do = e.callAnthropic
@@ -518,8 +521,10 @@ func (e *Extractor) callAnthropic(ctx context.Context, model, sysPrompt, userPro
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("anthropic-version", "2023-06-01")
-	req.Header.Set("x-api-key", e.cfg.APIKey)
-	req.Header.Set("Authorization", "Bearer "+e.cfg.APIKey)
+	if e.cfg.APIKey != "" {
+		req.Header.Set("x-api-key", e.cfg.APIKey)
+		req.Header.Set("Authorization", "Bearer "+e.cfg.APIKey)
+	}
 
 	resp, err := e.client.Do(req)
 	if err != nil {

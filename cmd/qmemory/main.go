@@ -60,6 +60,8 @@ func main() {
 		err = runRetry(ctx, args)
 	case "gc":
 		err = runGC(args)
+	case "move":
+		err = runMove(args)
 	case "init":
 		err = runInit(args)
 	case "index":
@@ -1128,6 +1130,7 @@ func runReportTo(args []string, out io.Writer) error {
 	jsonOut := fs.Bool("json", false, "Output structured JSON instead of human-readable summary")
 	htmlOut := fs.Bool("html", false, "Output self-contained offline HTML dashboard")
 	outFile := fs.String("out", "", "Optional output file path (used with --html or --json)")
+	fixLinks := fs.Bool("fix-links", false, "Repair self-referential supersedes links (supersedes == id) before reporting")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -1145,6 +1148,13 @@ func runReportTo(args []string, out io.Writer) error {
 	defer vault.Close()
 
 	now := time.Now().UTC()
+	var fixedLinks []string
+	if *fixLinks {
+		fixedLinks, err = vault.FixSelfSupersededLinks("", now)
+		if err != nil {
+			return err
+		}
+	}
 	since := now.Add(-time.Duration(*days) * 24 * time.Hour)
 	evs, err := telemetry.ReadWindow(vault.Root(), since)
 	if err != nil {
@@ -1252,6 +1262,13 @@ func runReportTo(args []string, out io.Writer) error {
 	}
 
 	fmt.Fprintf(out, "[健康体检与告警]\n")
+	if *fixLinks {
+		if len(fixedLinks) == 0 {
+			fmt.Fprintf(out, "  - 本次断链自愈：无需修复\n")
+		} else {
+			fmt.Fprintf(out, "  - 本次断链自愈（%d 张）：%s\n", len(fixedLinks), strings.Join(fixedLinks, ", "))
+		}
+	}
 	if hr.FailedHooks == 0 {
 		fmt.Fprintf(out, "  - 待重放失败会话：无\n")
 	} else {
@@ -1387,6 +1404,56 @@ func runGCTo(args []string, out io.Writer) error {
 	return nil
 }
 
+func runMove(args []string) error {
+	return runMoveTo(args, os.Stdout)
+}
+
+func runMoveTo(args []string, out io.Writer) error {
+	// Allow `<card-id> --to <project>` as well as `--to <project> <card-id>`.
+	var flagsOnly, positionals []string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if strings.HasPrefix(a, "-") {
+			flagsOnly = append(flagsOnly, a)
+			if !strings.Contains(a, "=") && a != "--json" && a != "-json" && i+1 < len(args) {
+				flagsOnly = append(flagsOnly, args[i+1])
+				i++
+			}
+		} else {
+			positionals = append(positionals, a)
+		}
+	}
+	fs := flag.NewFlagSet("move", flag.ContinueOnError)
+	vaultDir := fs.String("vault", "", "Vault directory")
+	toProject := fs.String("to", "", "Target project slug")
+	jsonOut := fs.Bool("json", false, "Output structured JSON")
+	if err := fs.Parse(flagsOnly); err != nil {
+		return err
+	}
+	positionals = append(positionals, fs.Args()...)
+	if len(positionals) != 1 || strings.TrimSpace(*toProject) == "" {
+		return errors.New("usage: qmemory move <card-id> --to <project> [--json] [--vault <dir>]")
+	}
+
+	vault, err := openDefaultVault(*vaultDir)
+	if err != nil {
+		return err
+	}
+	defer vault.Close()
+
+	card, err := vault.MoveCard(strings.TrimSpace(positionals[0]), strings.TrimSpace(*toProject), time.Now().UTC())
+	if err != nil {
+		return err
+	}
+	if *jsonOut {
+		b, _ := json.MarshalIndent(card, "", "  ")
+		_, err = fmt.Fprintln(out, string(b))
+		return err
+	}
+	_, err = fmt.Fprintf(out, "Moved [%s] -> project=%s (%s)\n", card.ID, card.Project, card.FilePath)
+	return err
+}
+
 func runInit(args []string) error {
 	return runInitTo(args, os.Stdout)
 }
@@ -1444,13 +1511,14 @@ func runInitTo(args []string, out io.Writer) error {
 }
 
 func printUsage() {
-	fmt.Fprintln(os.Stderr, `qmemory v0.5 - Local-first Markdown + SQLite FTS5 Knowledge Base
+	fmt.Fprintln(os.Stderr, `qmemory v0.7 - Local-first Markdown + SQLite FTS5 Knowledge Base
 
 Commands:
   qmemory init     [--client all|claude|codex|cursor] [--apply] [--bin <path>] [--json]
   qmemory backfill [--project <slug>] [--limit <n>] [--file <jsonl>] [--dry-run]
   qmemory retry    [--project <slug>] [--limit <n>] [--dry-run] [--vault <dir>]
   qmemory gc       [--project <slug>] [--stale-days 14] [--promote <id> --maturity confirmed | --quarantine <id>] [--json] [--vault <dir>]
+  qmemory move     <card-id> --to <project> [--json] [--vault <dir>]
   qmemory mcp      [--cwd <dir>] [--vault <dir>]
   qmemory hook     [--async] [--debounce 90s] [--file <jsonl>] [--cwd <dir>] [--vault <dir>]
   qmemory index    [--cwd <dir>] [--vault <dir>]
@@ -1458,5 +1526,5 @@ Commands:
   qmemory search   [--cwd <dir>] [--limit <n>] [--archived] <query>
   qmemory read     [--cwd <dir>] [--history] <card-id>
   qmemory status   [--vault <dir>]
-  qmemory report   [--days 7] [--stale-days 14] [--cwd <dir>] [--json | --html] [--out <file>] [--vault <dir>]`)
+  qmemory report   [--days 7] [--stale-days 14] [--cwd <dir>] [--fix-links] [--json | --html] [--out <file>] [--vault <dir>]`)
 }

@@ -7,6 +7,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -57,7 +59,7 @@ func TestExtractorDropsFabricatedQuotesAndRedacts(t *testing.T) {
 		Protocol: "anthropic",
 		BaseURL:  srv.URL,
 		APIKey:   "test",
-		Model:    "deepseek/deepseek-flash",
+		Model:    "test-model",
 	})
 
 	rec := &ingest.SessionRecord{
@@ -123,7 +125,7 @@ func TestBuildExtractionPromptHidesProfileCardsAndRedactsTopicKey(t *testing.T) 
 
 type fakeTimeoutErr struct{}
 
-func (fakeTimeoutErr) Error() string   { return "dial tcp 127.0.0.1:3425: i/o timeout" }
+func (fakeTimeoutErr) Error() string   { return "dial tcp localhost:8080: i/o timeout" }
 func (fakeTimeoutErr) Timeout() bool   { return true }
 func (fakeTimeoutErr) Temporary() bool { return true }
 
@@ -135,9 +137,9 @@ func TestCallLLMTransientNetRetryAndNoRetryOnHTTP4xx(t *testing.T) {
 	var attempts atomic.Int32
 	ext := NewExtractor(Config{
 		Protocol:     "anthropic",
-		BaseURL:      "http://127.0.0.1:3425",
+		BaseURL:      "http://localhost:8080",
 		APIKey:       "test",
-		Model:        "deepseek/deepseek-flash",
+		Model:        "test-model",
 		RetryBackoff: 5 * time.Millisecond,
 	})
 	ext.client = &http.Client{
@@ -390,6 +392,81 @@ func TestExtractDropsOnlyProgressReports(t *testing.T) {
 			}
 		} else if got.Action != "skip" || len(got.Items) != 0 {
 			t.Fatalf("noise persisted %+v", got)
+		}
+	}
+}
+
+func TestConfigFromEnv(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	t.Setenv("QMEMORY_CONFIG", path)
+	for _, key := range []string{"QMEMORY_LLM_PROTOCOL", "QMEMORY_LLM_BASE_URL", "QMEMORY_LLM_API_KEY", "QMEMORY_LLM_MODEL", "QMEMORY_MERGE_MODEL", "DEEPSEEK_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY"} {
+		t.Setenv(key, "")
+	}
+	if cfg := ConfigFromEnv(); cfg.BaseURL != "" || cfg.APIKey != "" {
+		t.Fatal("implicit endpoint or API key")
+	}
+	// Leave lower-priority keys set to verify provider selection order.
+	for _, tc := range []struct{ env, protocol, base, model string }{
+		{"ANTHROPIC_API_KEY", "anthropic", "https://api.anthropic.com", "claude-haiku-4-5"},
+		{"OPENAI_API_KEY", "openai", "https://api.openai.com/v1", "gpt-4o-mini"},
+		{"DEEPSEEK_API_KEY", "openai", "https://api.deepseek.com/v1", "deepseek-chat"},
+	} {
+		t.Setenv(tc.env, "  "+tc.env+" ")
+		cfg := ConfigFromEnv()
+		if cfg.Protocol != tc.protocol || cfg.BaseURL != tc.base || cfg.APIKey != tc.env || cfg.Model != tc.model {
+			t.Fatalf("wrong provider defaults for %s", tc.env)
+		}
+	}
+	clean, _ := ingest.Redact(`{"llm_base_url":"https://api.anthropic.com/","llm_protocol":"ANTHROPIC","llm_model":"primary","merge_model":"review"}`)
+	if err := os.WriteFile(path, []byte(clean), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := ConfigFromEnv()
+	if cfg.BaseURL != "https://api.anthropic.com" || cfg.Protocol != "anthropic" || cfg.Model != "primary" || cfg.MergeModel != "review" || cfg.APIKey != "ANTHROPIC_API_KEY" {
+		t.Fatal("file settings did not override provider defaults")
+	}
+	t.Setenv("QMEMORY_LLM_BASE_URL", " https://example.invalid/v1/ ")
+	if ConfigFromEnv().APIKey != "" {
+		t.Fatal("vendor key passed to unrelated host")
+	}
+	t.Setenv("QMEMORY_LLM_PROTOCOL", " OpenAI ")
+	t.Setenv("QMEMORY_LLM_MODEL", "custom")
+	t.Setenv("QMEMORY_LLM_API_KEY", "dummy")
+	t.Setenv("QMEMORY_MERGE_MODEL", "other")
+	cfg = ConfigFromEnv()
+	if cfg.BaseURL != "https://example.invalid/v1" || cfg.Protocol != "openai" || cfg.Model != "custom" || cfg.MergeModel != "other" || cfg.APIKey != "dummy" {
+		t.Fatal("environment did not override file settings")
+	}
+}
+
+func TestCallLLMConfigurationGuard(t *testing.T) {
+	for _, tc := range []struct {
+		base, key string
+		allowed   bool
+	}{
+		{"", "", false},
+		{"", "dummy", false},
+		{"https://example.invalid", " ", false},
+		{"http://localhost.example.invalid", "", false},
+		{"http://localhost@example.invalid", "", false},
+		{"http://127.0.0.2:8080", "", true},
+		{"http://[::1]:8080", "", true},
+		{"http://LOCALHOST", "", true},
+		{"https://example.invalid", "dummy", true},
+	} {
+		ext := NewExtractor(Config{BaseURL: tc.base, APIKey: tc.key})
+		calls := 0
+		ext.client.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			calls++
+			return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"choices":[{"message":{"content":"ok"}}]}`))}, nil
+		})
+		got, err := ext.callLLM(t.Context(), "model", "sys", "user")
+		if tc.allowed {
+			if err != nil || got != "ok" || calls != 1 {
+				t.Errorf("endpoint %q calls=%d err=%v", tc.base, calls, err)
+			}
+		} else if !errors.Is(err, ErrLLMNotConfigured) || calls != 0 {
+			t.Errorf("unconfigured endpoint %q calls=%d err=%v", tc.base, calls, err)
 		}
 	}
 }

@@ -279,7 +279,7 @@ func TestRunHookSkipsScratchSessions(t *testing.T) {
 	vaultDir := filepath.Join(base, "vault")
 	transcriptPath := filepath.Join(base, "rollout-scratch.jsonl")
 	lines := strings.Join([]string{
-		`{"type":"session_meta","payload":{"id":"sess-scratch","cwd":"/home/ubuntu/.t3/scratch/2026-12-17-chat","timestamp":"2026-12-17T10:00:00Z"}}`,
+		`{"type":"session_meta","payload":{"id":"sess-scratch","cwd":"/home/demo/.t3/scratch/2026-12-17-chat","timestamp":"2026-12-17T10:00:00Z"}}`,
 		`{"type":"event_msg","payload":{"type":"user_message","message":"随便聊聊最近有什么好玩的工具"}}`,
 		`{"type":"event_msg","payload":{"type":"agent_message","message":"可以看看几个开源项目"}}`,
 	}, "\n")
@@ -296,7 +296,7 @@ func TestRunHookSkipsScratchSessions(t *testing.T) {
 		t.Fatalf("expected scratch session to skip cleanly, got isWorker=%t err=%v", isWorker, err)
 	}
 	// 2. Skipped early via --cwd hint before spawning async worker
-	if isWorker, err := runHook(context.Background(), []string{"--async", "--vault", vaultDir, "--file", transcriptPath, "--cwd", `\\wsl.localhost\Ubuntu-24.04\home\ubuntu\.t3\scratch\chat`}); isWorker || err != nil {
+	if isWorker, err := runHook(context.Background(), []string{"--async", "--vault", vaultDir, "--file", transcriptPath, "--cwd", `\\wsl.localhost\Ubuntu-24.04\home\demo\.t3\scratch\chat`}); isWorker || err != nil {
 		t.Fatalf("expected async scratch hint to skip cleanly, got isWorker=%t err=%v", isWorker, err)
 	}
 	if _, err := os.Stat(vaultDir); !os.IsNotExist(err) {
@@ -486,5 +486,49 @@ func TestRunInitDryRunAndApply(t *testing.T) {
 	}
 	if !strings.Contains(applyBuf.String(), "configured") {
 		t.Fatalf("expected configured in apply output:\n%s", applyBuf.String())
+	}
+}
+
+func TestMoveCardAndDoctorFixLinks(t *testing.T) {
+	base := t.TempDir()
+	vaultDir := filepath.Join(base, "vault")
+	v, err := store.OpenVault(vaultDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := v.UpsertCard(store.Card{
+		Project: "proj-a", TopicKey: "arch/move-me", Type: store.TypeDecision, Maturity: store.MaturityConfirmed,
+		Title: "归属到 proj-b 的决策", Conclusion: "应迁移到 proj-b",
+	}, false, time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Inject a self-referential supersedes link on disk
+	brokenPath := filepath.Join(vaultDir, "projects", "proj-a", "cards", "DEC-20261217-self01.md")
+	brokenMD := "---\nid: DEC-20261217-self01\nproject: proj-a\ntopic_key: arch/broken\ntype: decision\nstatus: active\nmaturity: confirmed\nsupersedes: DEC-20261217-self01\nupdated_at: 2026-12-17T08:00:00Z\n---\n\n# 自引用断链卡片\n\n## 核心结论\n修复自引用断链。\n"
+	if err := os.WriteFile(brokenPath, []byte(brokenMD), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	_ = v.Close()
+
+	// 1. Move card using `<card-id> --to <project>` positional-first syntax
+	var moveBuf bytes.Buffer
+	if err := runMoveTo([]string{c.ID, "--to", "proj-b", "--vault", vaultDir}, &moveBuf); err != nil {
+		t.Fatalf("runMoveTo: %v", err)
+	}
+	if !strings.Contains(moveBuf.String(), "project=proj-b") {
+		t.Fatalf("unexpected move output: %s", moveBuf.String())
+	}
+
+	// 2. Repair self-referential supersedes link via report --fix-links
+	var repBuf bytes.Buffer
+	if err := runReportTo([]string{"--vault", vaultDir, "--fix-links"}, &repBuf); err != nil {
+		t.Fatalf("runReportTo --fix-links: %v", err)
+	}
+	if !strings.Contains(repBuf.String(), "DEC-20261217-self01") {
+		t.Fatalf("expected repaired card ID in report output:\n%s", repBuf.String())
 	}
 }

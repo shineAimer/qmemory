@@ -506,14 +506,17 @@ func truncateRunes(s string, limit int) string {
 	return string(r[:limit]) + "…"
 }
 
-// promotedMarkdown preserves custom frontmatter fields, comments and the
+// editedMarkdown preserves custom frontmatter fields, comments and the
 // original Markdown body, including files that have no frontmatter yet.
-func promotedMarkdown(raw string, maturity CardMaturity, updatedAt string) string {
+func editedMarkdown(raw, field, value, updatedAt string) string {
 	newline := "\n"
 	if strings.Contains(raw, "\r\n") {
 		newline = "\r\n"
 	}
-	fields := "maturity: " + quoteYAML(string(maturity)) + newline + "updated_at: " + quoteYAML(updatedAt) + newline
+	fields := "updated_at: " + quoteYAML(updatedAt) + newline
+	if value != "" {
+		fields = field + ": " + quoteYAML(value) + newline + fields
+	}
 	trimmed := strings.TrimLeft(raw, "\ufeff\r\n ")
 	first, rest, _ := strings.Cut(trimmed, "\n")
 	if strings.TrimSuffix(first, "\r") == "---" {
@@ -528,7 +531,7 @@ func promotedMarkdown(raw string, maturity CardMaturity, updatedAt string) strin
 			}
 			key, _, ok := strings.Cut(line, ":")
 			key = strings.TrimSpace(key)
-			if !ok || (key != "maturity" && key != "updated_at") {
+			if !ok || (key != field && key != "updated_at") {
 				b.WriteString(rest[:len(rest)-len(after)])
 			}
 			rest = after

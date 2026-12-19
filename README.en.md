@@ -94,17 +94,23 @@ qmemory init --apply
 
 ---
 
-## Environment Variables
+## Configuration (Env Vars & `config.json`)
+
+Precedence: `QMEMORY_LLM_*` environment variables > `~/.local/share/qmemory/config.json` (or `QMEMORY_CONFIG`) > provider API key env vars (`DEEPSEEK_API_KEY` / `OPENAI_API_KEY` / `ANTHROPIC_API_KEY`).
 
 | Variable | Description | Default |
 |---|---|---|
 | `QMEMORY_HOME` | Vault root directory | `~/.local/share/qmemory/vault` |
-| `DEEPSEEK_API_KEY` | Official DeepSeek OpenAI-compatible API key (`https://api.deepseek.com/v1`) | empty |
+| `QMEMORY_CONFIG` | Local JSON config path | `~/.local/share/qmemory/config.json` |
+| `DEEPSEEK_API_KEY` | Official DeepSeek API key (`https://api.deepseek.com/v1`) | empty |
+| `OPENAI_API_KEY` | Official OpenAI API key (`https://api.openai.com/v1`) | empty |
+| `ANTHROPIC_API_KEY` | Official Anthropic API key (`https://api.anthropic.com`) | empty |
 | `QMEMORY_LLM_PROTOCOL` | Extraction API protocol: `openai` or `anthropic` | auto-detected |
-| `QMEMORY_LLM_BASE_URL` | Custom OpenAI / Anthropic-compatible endpoint | `http://127.0.0.1:3425` |
+| `QMEMORY_LLM_BASE_URL` | Custom OpenAI / Anthropic-compatible endpoint | empty |
 | `QMEMORY_LLM_API_KEY` | Custom endpoint API key | empty |
-| `QMEMORY_LLM_MODEL` | Primary fast distillation model | `deepseek/deepseek-flash` |
+| `QMEMORY_LLM_MODEL` | Primary fast distillation model | provider default |
 | `QMEMORY_MERGE_MODEL` | Optional stronger fallback model (auto-escalated on malformed JSON or `supersede` review) | empty |
+| `QMEMORY_IGNORE_DIRS` | Extra directory names to skip (comma-separated, supports trailing `*` prefix match) | empty |
 
 ---
 
@@ -115,11 +121,12 @@ qmemory init     [--client all|claude|codex|cursor] [--apply] [--bin <path>] [--
 qmemory backfill [--project <slug>] [--limit <n>] [--file <jsonl>] [--dry-run]
 qmemory retry    [--project <slug>] [--limit <n>] [--dry-run] [--vault <dir>]
 qmemory gc       [--project <slug>] [--stale-days 14] [--promote <id> --maturity confirmed | --quarantine <id>] [--json]
+qmemory move     <card-id> --to <project> [--json] [--vault <dir>]
 qmemory search   [--cwd <dir>] [--limit <n>] [--archived] <query>
 qmemory read     [--cwd <dir>] [--history] <card-id>
 qmemory sync     [--rebuild] [--vault <dir>]
 qmemory status   [--vault <dir>]
-qmemory report   [--days 7] [--stale-days 14] [--cwd <dir>] [--json | --html] [--out <file>]
+qmemory report   [--days 7] [--stale-days 14] [--cwd <dir>] [--fix-links] [--json | --html] [--out <file>]
 qmemory mcp      [--cwd <dir>] [--vault <dir>]
 ```
 
