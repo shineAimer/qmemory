@@ -72,18 +72,30 @@ flowchart LR
 ```bash
 go test -tags sqlite_fts5 -run TestBenchmarkMetricsSummary -v ./internal/store
 go test -tags sqlite_fts5 -bench=. -benchmem ./internal/store
+go test -tags sqlite_fts5 -run TestABEvalSummary -v ./internal/eval
 ```
+
+### 离线 A/B 对照实测（120 张现行卡 + 5 张废止旧卡 / 15 场景）
+
+| 方案 | 目标覆盖率 | MRR@5 | 废止旧卡误召回率 | 平均字节 | 平均估算 Token | Token 节省比 |
+|---|---:|---:|---:|---:|---:|---:|
+| A. 无记忆基线 | 0% | — | 0% | 0 | 0 | 100% |
+| B. 全量注入上下文 | 100% | — | 100% | 57,475 | 16,394 | 0% |
+| **C. QMemory（L1+L2+L3）** | **100% (Recall@5)** | **0.9667** | **0%** | **5,150** | **1,429** | **91.29%** |
 
 ---
 
-## 快速上手（30 秒接入）
+## 快速上手（30 秒接入 / 零配置体验 Demo）
 
 需 Go 1.24+ 与 C 编译器（静态编译内置 SQLite FTS5）：
 
 ```bash
-go test -tags sqlite_fts5 -race ./...
-go build -tags sqlite_fts5 -o bin/qmemory ./cmd/qmemory
-install -m 0755 bin/qmemory ~/.local/bin/qmemory
+# 一键从源码编译并安装到 ~/.local/bin/qmemory
+./scripts/install.sh
+
+# 零配置体验内置合成示例知识库（不写入示例仓目录，建议复制到临时目录后体验交互 UI）
+tmp_demo=$(mktemp -d) && cp -r examples/demo-vault "$tmp_demo/vault"
+qmemory ui --vault "$tmp_demo/vault"
 
 # 1. 自动探测本机 Claude Code / Codex / Cursor 客户端（默认只读预览）
 qmemory init

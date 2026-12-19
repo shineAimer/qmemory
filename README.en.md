@@ -72,18 +72,30 @@ Reproduce locally:
 ```bash
 go test -tags sqlite_fts5 -run TestBenchmarkMetricsSummary -v ./internal/store
 go test -tags sqlite_fts5 -bench=. -benchmem ./internal/store
+go test -tags sqlite_fts5 -run TestABEvalSummary -v ./internal/eval
 ```
+
+### Offline A/B Evaluation (120 Active + 5 Superseded Cards / 15 Queries)
+
+| Strategy | Target Coverage | MRR@5 | Stale Rule Leakage | Avg Bytes | Avg Est. Tokens | Token Savings |
+|---|---:|---:|---:|---:|---:|---:|
+| A. No Memory | 0% | — | 0% | 0 | 0 | 100% |
+| B. Full Context Dump | 100% | — | 100% | 57,475 | 16,394 | 0% |
+| **C. QMemory (L1+L2+L3)** | **100% (Recall@5)** | **0.9667** | **0%** | **5,150** | **1,429** | **91.29%** |
 
 ---
 
-## Quick Start
+## Quick Start & Zero-Setup Demo
 
 Requires Go 1.24+ and a C compiler (for embedded SQLite FTS5):
 
 ```bash
-go test -tags sqlite_fts5 -race ./...
-go build -tags sqlite_fts5 -o bin/qmemory ./cmd/qmemory
-install -m 0755 bin/qmemory ~/.local/bin/qmemory
+# Build & install to ~/.local/bin/qmemory
+./scripts/install.sh
+
+# Try the interactive Web UI on a temporary copy of the synthetic demo vault
+tmp_demo=$(mktemp -d) && cp -r examples/demo-vault "$tmp_demo/vault"
+qmemory ui --vault "$tmp_demo/vault"
 
 # 1. Detect installed AI clients (Claude Code / Codex / Cursor) in read-only dry-run mode
 qmemory init
