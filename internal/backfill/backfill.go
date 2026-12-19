@@ -344,7 +344,7 @@ func IngestSingleSessionAt(ctx context.Context, vault *store.Vault, ext *extract
 		if strings.EqualFold(it.Scope, "personal") {
 			targetProj = "personal"
 		}
-		isSupersede := strings.EqualFold(it.Mode, "supersede")
+		isSupersede := strings.EqualFold(strings.TrimSpace(it.Mode), "supersede")
 		card := store.Card{
 			Project:    targetProj,
 			TopicKey:   it.TopicKey,
@@ -358,6 +358,9 @@ func IngestSingleSessionAt(ctx context.Context, vault *store.Vault, ext *extract
 			Reason:     it.Reason,
 			Excluded:   it.Excluded,
 			Quote:      it.Quote,
+		}
+		if isSupersede {
+			card.TargetSupersedeID = it.SupersedesID
 		}
 		written, upErr := vault.UpsertCard(card, isSupersede, ts)
 		if upErr != nil {

@@ -85,7 +85,8 @@ func ConfigFromEnv() Config {
 
 // ExtractedItem is a single validated knowledge item produced by the 4-question prompt.
 type ExtractedItem struct {
-	Mode          string   `json:"mode"`     // "create" | "refine" | "supersede"
+	Mode          string   `json:"mode"` // "create" | "refine" | "supersede"
+	SupersedesID  string   `json:"supersedes_id,omitempty"`
 	Scope         string   `json:"scope"`    // "project" | "personal"
 	Type          string   `json:"type"`     // "decision" | "bugfix" | "correction" | "rule"
 	Maturity      string   `json:"maturity"` // "discussed" | "confirmed" | "implemented" | "verified"
@@ -105,6 +106,7 @@ type ExtractionResult struct {
 	Action       string          `json:"action"` // "skip" | "save"
 	Brief        string          `json:"brief"`
 	Items        []ExtractedItem `json:"items"`
+	DroppedNoise int             `json:"dropped_noise,omitempty"`
 	DroppedQuote int             `json:"dropped_unverified_quotes"`
 }
 
@@ -221,6 +223,12 @@ func (e *Extractor) Extract(ctx context.Context, project string, rec *ingest.Ses
 			continue
 		}
 		it.Title, _ = ingest.Redact(strings.TrimSpace(it.Title))
+		it.Excluded, _ = ingest.Redact(strings.TrimSpace(it.Excluded))
+		if store.IsProgressNoiseTitle(store.CardType(strings.ToLower(strings.TrimSpace(it.Type))), it.Title, it.Excluded) {
+			result.DroppedNoise++
+			continue
+		}
+		it.SupersedesID, _ = ingest.Redact(strings.TrimSpace(it.SupersedesID))
 		rawTopic := strings.TrimSpace(it.TopicKey)
 		if rawTopic == "" {
 			rawTopic = strings.TrimSpace(it.TopicKeyCamel)
@@ -234,7 +242,6 @@ func (e *Extractor) Extract(ctx context.Context, project string, rec *ingest.Ses
 		it.TopicKeyCamel = ""
 		it.Conclusion, _ = ingest.Redact(strings.TrimSpace(it.Conclusion))
 		it.Reason, _ = ingest.Redact(strings.TrimSpace(it.Reason))
-		it.Excluded, _ = ingest.Redact(strings.TrimSpace(it.Excluded))
 		it.Quote, _ = ingest.Redact(strings.TrimSpace(it.Quote))
 		for i := range it.Tags {
 			it.Tags[i], _ = ingest.Redact(strings.TrimSpace(it.Tags[i]))
@@ -308,6 +315,8 @@ const systemPrompt = `你是一个极度克制的软件工程长期知识提炼�
 
 严格纪律（违反即失败）：
 - 宁缺毋滥（Skip First）：常规改样式、普通读代码查状态、跑构建、一次性小操作、无定论闲聊，一律返回 {"action":"skip","brief":"...","items":[]}！绝不硬凑卡片！
+- 禁止提炼“某功能或模块已落地、已完成、已通过回归、排期顺延”等进度流水账，进度只写入 brief。
+- 禁止提炼“本次重构只用某模型”等临时单次调度指令，不得将其当成长期偏好或规则。
 - 克制粒度（防细碎卡膨胀）：
   * bugfix 仅沉淀跨会话仍可能复发、或揭示模块隐性契约/通用根因的问题；单次临时调试、微调拼写或同类局部修补不要另建新卡，优先对已有同模块 topic_key 做 mode="refine" 合并；
   * 单次会话最多输出 3 条最高价值卡片，聚焦最核心的决定、红线或根因。
@@ -320,7 +329,7 @@ const systemPrompt = `你是一个极度克制的软件工程长期知识提炼�
 - topic_key 演进规则：对照下方给出的【当前项目已有活跃知识卡】：
   * 若是全新议题：mode="create"，起一个清晰的英文短路径如 "payment/stored-card-rule"
   * 若是对已有 topic_key 同一方向补充新细节/新验证：复用该 topic_key，设 mode="refine"
-  * 若推翻、废止或修改了已有 topic_key 的核心结论/阈值/技术选型：复用该 topic_key，设 mode="supersede"（系统会自动把旧卡原件归档保留）
+  * 若新规则明确推翻或废止已有卡的核心结论、阈值或技术选型，即使 topic_key 不同，也设 mode="supersede"，将旧卡方括号内的 ID 原样填入 supersedes_id（不含方括号）。同一议题优先复用原 topic_key，禁止编造 ID，其他模式省略 supersedes_id。
   * 严禁自动创建、修改或替代任何 profile/* 个人画像卡（profile/* 仅允许用户显式调用 memory_record 手动维护）
 - scope 默认填 "project"；仅当用户表达了跨所有项目通用的工程协作规范时填 "personal"。若当前项目标识为 "personal"，严禁把单一代码仓内部的局部实现或单次 bug 修复细节写入 personal，只沉淀跨项目长期通用的工程规则。
 - 只输出一个合法 JSON 对象，禁止输出 Markdown 代码块包裹或任何额外解释文字。`
@@ -346,7 +355,7 @@ func buildExtractionPrompt(project, corpus string, existing []store.Card) string
 	b.WriteString(`
 
 请严格按以下 JSON 结构返回（不要用 markdown 代码块）：
-{"action":"skip 或 save","brief":"35字内一句话概括本次会话做了什么","items":[{"mode":"create|refine|supersede","scope":"project|personal","type":"decision|bugfix|correction|rule","maturity":"discussed|confirmed|implemented|verified","topic_key":"module/topic-slug","title":"25字内中文标题","conclusion":"核心结论或规则","reason":"原因或故障根因","excluded":"已排除方案或踩坑点（无则空字符串）","quote":"从上面会话逐字复制的一句关键原话（至少6个汉字或字母）","tags":["标签1","标签2"]}]}`)
+{"action":"skip 或 save","brief":"35字内一句话概括本次会话做了什么","items":[{"mode":"create|refine|supersede","supersedes_id":"仅 supersede 时填写旧卡 ID","scope":"project|personal","type":"decision|bugfix|correction|rule","maturity":"discussed|confirmed|implemented|verified","topic_key":"module/topic-slug","title":"25字内中文标题","conclusion":"核心结论或规则","reason":"原因或故障根因","excluded":"已排除方案或踩坑点（无则空字符串）","quote":"从上面会话逐字复制的一句关键原话（至少6个汉字或字母）","tags":["标签1","标签2"]}]}`)
 	return b.String()
 }
 
@@ -359,11 +368,12 @@ func writePromptCardList(b *strings.Builder, cards []store.Card, limit int) {
 		cards = cards[:limit]
 	}
 	for _, c := range cards {
+		id, _ := ingest.Redact(c.ID)
 		topicKey, _ := ingest.Redact(c.TopicKey)
 		title, _ := ingest.Redact(c.Title)
 		summary, _ := ingest.Redact(c.SummaryLine())
-		b.WriteString(fmt.Sprintf("- topic_key=%s | type=%s | title=%s | 结论=%s\n",
-			topicKey, c.Type, title, summary))
+		b.WriteString(fmt.Sprintf("- [%s] topic_key=%s | type=%s | title=%s | 结论=%s\n",
+			id, topicKey, c.Type, title, summary))
 	}
 	b.WriteString("\n")
 }

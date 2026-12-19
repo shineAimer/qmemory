@@ -86,6 +86,7 @@ func TestExtractorDropsFabricatedQuotesAndRedacts(t *testing.T) {
 func TestBuildExtractionPromptHidesProfileCardsAndRedactsTopicKey(t *testing.T) {
 	existing := []store.Card{
 		{
+			ID:         "DEC-old",
 			Project:    "acme-app",
 			TopicKey:   "rpc/sk-1234567890abcdef123456",
 			Type:       store.TypeDecision,
@@ -109,7 +110,7 @@ func TestBuildExtractionPromptHidesProfileCardsAndRedactsTopicKey(t *testing.T) 
 	}
 
 	prompt := buildExtractionPrompt("acme-app", "测试对话内容", existing)
-	if !strings.Contains(prompt, "【当前项目已有活跃知识卡】") {
+	if !strings.Contains(prompt, "- [DEC-old] topic_key=rpc/") || !strings.Contains(prompt, "supersedes_id") {
 		t.Fatalf("expected project card section in prompt:\n%s", prompt)
 	}
 	if strings.Contains(prompt, "profile/comm-and-style") || strings.Contains(prompt, "协作沟通与反迎合偏好") || strings.Contains(prompt, "env-and-role") {
@@ -357,5 +358,38 @@ func TestExtractCanceledBeforeRequest(t *testing.T) {
 	rec := &ingest.SessionRecord{Turns: []ingest.Turn{{UserText: "现在确认请求超时调整为三十秒。"}}}
 	if _, err := ext.Extract(ctx, "rpc", rec, nil); !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected canceled, got %v", err)
+	}
+}
+
+func TestExtractDropsOnlyProgressReports(t *testing.T) {
+	for _, mixed := range []bool{false, true} {
+		items := []ExtractedItem{
+			{Type: "decision", Title: "导出功能已完成", Conclusion: "导出功能已完成", Quote: "导出功能已完成"},
+			{Type: "decision", Title: "虚构进度已完成", Conclusion: "虚构", Quote: "虚构功能已完成"},
+		}
+		if mixed {
+			items = append(items, ExtractedItem{Type: "decision", Title: "解析器已落地", Conclusion: "解析器只处理本地文件", Excluded: "网络读取", Quote: "解析器只处理本地文件"})
+		}
+		raw, err := json.Marshal(ExtractionResult{Action: "save", Items: items})
+		if err != nil {
+			t.Fatal(err)
+		}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_ = json.NewEncoder(w).Encode(map[string]any{"content": []map[string]string{{"type": "text", "text": string(raw)}}})
+		}))
+		ext := NewExtractor(Config{Protocol: "anthropic", BaseURL: srv.URL})
+		rec := &ingest.SessionRecord{Turns: []ingest.Turn{{UserText: "导出功能已完成，解析器只处理本地文件。"}}}
+		got, err := ext.Extract(context.Background(), "app", rec, nil)
+		srv.Close()
+		if err != nil || got.DroppedNoise != 1 || got.DroppedQuote != 1 {
+			t.Fatalf("unexpected counters %+v %v", got, err)
+		}
+		if mixed {
+			if got.Action != "save" || len(got.Items) != 1 || got.Items[0].Excluded != "网络读取" {
+				t.Fatalf("lost decision %+v", got)
+			}
+		} else if got.Action != "skip" || len(got.Items) != 0 {
+			t.Fatalf("noise persisted %+v", got)
+		}
 	}
 }

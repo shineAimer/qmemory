@@ -54,6 +54,9 @@ type Card struct {
 	Sources      []string     `json:"sources,omitempty"`
 	UpdatedAt    string       `json:"updated_at"`
 
+	// TargetSupersedeID is a request hint, never part of persisted history.
+	TargetSupersedeID string `yaml:"-" json:"-"`
+
 	// Summary is the indexed excerpt for metadata-only snapshots.
 	Summary string `json:"summary,omitempty"`
 
@@ -149,6 +152,28 @@ func NormalizeCardType(s string) CardType {
 	default:
 		return TypeDecision
 	}
+}
+
+var progressReport = regexp.MustCompile(
+	`(已(全部|正式|顺利)?(落地|完成|上线|交付|完工|通过回归(测试)?|完成回归(测试)?)|回归(测试)?已?通过|排期已?顺延)` +
+		`([，,、 ]*(并|且)?已?(落地|完成|上线|通过回归(测试)?|回归(测试)?通过))*[。.!！]*$`)
+
+// IsProgressNoiseTitle recognizes completion reports only. A decision with
+// rationale, constraints or a rejected alternative is worth keeping.
+func IsProgressNoiseTitle(cardType CardType, title, excluded string) bool {
+	if cardType != TypeDecision || strings.TrimSpace(excluded) != "" {
+		return false
+	}
+	title = strings.TrimSpace(title)
+	for _, marker := range []string{
+		"避免", "禁止", "原因", "根因", "弃用", "必须", "不得", "仅限", "改为", "采用",
+		"约束", "不再", "因为", "防止", "状态", "标记", "不能", "要求", "改用", "决定",
+	} {
+		if strings.Contains(title, marker) {
+			return false
+		}
+	}
+	return progressReport.MatchString(title)
 }
 
 // NormalizeMaturity coerces unknown maturity strings safely (defaulting conservatively to discussed).

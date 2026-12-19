@@ -249,3 +249,31 @@ func TestSessionDigestCompatibility(t *testing.T) {
 		t.Fatalf("digest incompatible with legacy ledger: %s", got)
 	}
 }
+
+func TestIngestSingleSessionAtSupersedesByID(t *testing.T) {
+	v, err := store.OpenVault(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	now := time.Now()
+	old, err := v.UpsertCard(store.Card{Project: "app", ID: "rule-legacy", TopicKey: "build/cache", Type: store.TypeRule, Title: "构建缓存可共享"}, false, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		text := `{"action":"save","items":[{"mode":"supersede","supersedes_id":" rule-legacy ","type":"rule","topic_key":"workspace/isolation","title":"工作区隔离要求","conclusion":"禁止跨项目共享构建缓存","quote":"禁止跨项目共享构建缓存"}]}`
+		_ = json.NewEncoder(w).Encode(map[string]any{"content": []map[string]string{{"type": "text", "text": text}}})
+	}))
+	defer srv.Close()
+	ext := extract.NewExtractor(extract.Config{Protocol: "anthropic", BaseURL: srv.URL})
+	rec := &ingest.SessionRecord{Turns: []ingest.Turn{{UserText: "以后禁止跨项目共享构建缓存。"}}}
+	stats, err := IngestSingleSessionAt(context.Background(), v, ext, "app", "", rec, now.Add(time.Hour))
+	if err != nil || stats.Superseded != 1 || stats.Created != 0 {
+		t.Fatalf("stats %+v %v", stats, err)
+	}
+	cards, err := v.ActiveCards("app")
+	if err != nil || len(cards) != 1 || cards[0].TopicKey != "workspace/isolation" || cards[0].Supersedes != old.ID {
+		t.Fatalf("cards %+v %v", cards, err)
+	}
+}

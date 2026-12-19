@@ -1365,6 +1365,13 @@ func runGCTo(args []string, out io.Writer) error {
 				c.ID, c.Project, c.Title, c.UpdatedAt[:min(10, len(c.UpdatedAt))], c.ID, c.ID)
 		}
 	}
+	if len(plan.ProgressNoise) > 0 {
+		fmt.Fprintf(out, "\n[疑似进度流水账卡] (%d 张，可按需可逆隔离以保持 L1 信噪比)\n", len(plan.ProgressNoise))
+		for _, c := range plan.ProgressNoise {
+			fmt.Fprintf(out, "  - [%s] (%s) %s (更新于 %s)\n    可逆隔离: qmemory gc --quarantine %s\n",
+				c.ID, c.Project, c.Title, c.UpdatedAt[:min(10, len(c.UpdatedAt))], c.ID)
+		}
+	}
 	if len(plan.UnparsedDates) > 0 {
 		fmt.Fprintf(out, "\n[日期无法解析的草稿] (%d 张，请人工核对)\n", len(plan.UnparsedDates))
 		for _, c := range plan.UnparsedDates {
