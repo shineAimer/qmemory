@@ -114,6 +114,9 @@ func OpenVault(root string) (*Vault, error) {
 	if err := os.MkdirAll(filepath.Join(absRoot, "projects"), 0o700); err != nil {
 		return nil, err
 	}
+	if realRoot, err := filepath.EvalSymlinks(absRoot); err == nil {
+		absRoot = realRoot
+	}
 
 	lockPath := filepath.Join(absRoot, ".vault.lock")
 	lf, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)

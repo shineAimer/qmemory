@@ -457,3 +457,41 @@ func TestReadResultRedactsOriginalAndHistory(t *testing.T) {
 		t.Fatal("expected redaction of both the original and historical Markdown")
 	}
 }
+
+func TestOpenVaultCanonicalizesSymlinkedAncestorForPromoteAndRead(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX directory symlink test")
+	}
+	base := t.TempDir()
+	realDir := filepath.Join(base, "private-var", "vault")
+	if err := os.MkdirAll(realDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	linkParent := filepath.Join(base, "var-link")
+	if err := os.Symlink(filepath.Join(base, "private-var"), linkParent); err != nil {
+		t.Fatal(err)
+	}
+
+	v := testVaultAt(t, filepath.Join(linkParent, "vault"))
+	now := time.Date(2026, 12, 19, 0, 0, 0, 0, time.UTC)
+	path := writeManualCard(t, v, "first", "---\nid: first\ntopic_key: same\nmaturity: discussed\nupdated_at: 2026-12-01T00:00:00Z\n---\n# 标题\n")
+	if _, err := v.Sync(); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := v.PromoteCard("first", MaturityConfirmed, now)
+	if err != nil {
+		t.Fatalf("PromoteCard: %v", err)
+	}
+	if got.FilePath != path {
+		t.Fatalf("PromoteCard FilePath mismatch under symlinked ancestor: got=%q want=%q", got.FilePath, path)
+	}
+	read, err := v.ReadCard([]string{"personal"}, "first", false)
+	if err != nil {
+		t.Fatalf("ReadCard: %v", err)
+	}
+	rel, err := filepath.Rel(v.Root(), read.FilePath)
+	if err != nil || strings.HasPrefix(rel, "..") {
+		t.Fatalf("ReadCard FilePath escaped v.Root(): root=%q file=%q rel=%q err=%v", v.Root(), read.FilePath, rel, err)
+	}
+}
