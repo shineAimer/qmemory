@@ -269,7 +269,7 @@ func TestRunReportJSONAndAgentsDrift(t *testing.T) {
 	if err := runReportTo([]string{"--vault", vaultDir, "--cwd", projDir, "--days", "7"}, &textBuf); err != nil {
 		t.Fatalf("runReport text: %v", err)
 	}
-	if !strings.Contains(textBuf.String(), "命中率 50.0%") || !strings.Contains(textBuf.String(), "陈年未验证排查") {
+	if !strings.Contains(textBuf.String(), "命中率 50.0%") || !strings.Contains(textBuf.String(), "陈年未验证排查") || !strings.Contains(textBuf.String(), "重复卡片 ID：无") {
 		t.Fatalf("unexpected report text output:\n%s", textBuf.String())
 	}
 }

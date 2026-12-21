@@ -815,3 +815,192 @@ func TestIndexBudgetIncludesLongRedlines(t *testing.T) {
 		t.Fatalf("incomplete redline footer: %s", idx)
 	}
 }
+
+func TestDuplicateCardIDSyncStabilityAndUpsertAtomicity(t *testing.T) {
+	v, err := OpenVault(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+
+	now := time.Date(2026, 12, 21, 8, 45, 0, 0, time.UTC)
+	// 1. Cross-project duplicate ID on disk
+	personalExisting, err := v.UpsertCard(Card{
+		ID: "PERS-KEEP-1", Project: "personal", TopicKey: "ui/existing",
+		Type: TypeRule, Title: "现有个人规则卡", Conclusion: "原结论",
+	}, false, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.UpsertCard(Card{
+		ID: "DUP-CROSS-1", Project: "app", TopicKey: "rule/dup",
+		Type: TypeRule, Title: "跨项目重复卡", Conclusion: "app 版本",
+	}, false, now); err != nil {
+		t.Fatal(err)
+	}
+	dupPersonal := filepath.Join(v.projectBaseDir("personal"), "cards", "DUP-CROSS-1-dup.md")
+	if err := os.MkdirAll(filepath.Dir(dupPersonal), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dupPersonal, []byte("---\nid: DUP-CROSS-1\nproject: personal\ntopic_key: rule/dup\ntype: rule\nstatus: active\nmaturity: confirmed\nupdated_at: \"2026-12-21T08:40:00Z\"\n---\n\n# 跨项目重复卡\n\n## 要点\n- [结论] personal 版本\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := v.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	if changed, err := v.Sync(); err != nil || changed != 0 {
+		t.Fatalf("cross-project duplicate ID should not flip-flop on repeated sync: changed=%d err=%v", changed, err)
+	}
+
+	// app already owned DUP-CROSS-1 in SQLite, so personal is the conflicting loser.
+	var ownerProj string
+	if err := v.db.QueryRow(`SELECT project FROM cards WHERE id = ?`, "DUP-CROSS-1").Scan(&ownerProj); err != nil {
+		t.Fatal(err)
+	}
+	if ownerProj != "app" {
+		t.Fatalf("expected existing owner app to retain DUP-CROSS-1, got %q", ownerProj)
+	}
+	loserProj := "personal"
+
+	beforeEntries, err := os.ReadDir(filepath.Join(v.projectBaseDir(loserProj), "cards"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Upsert in loserProj must fail BEFORE writing any new .md file or archiving existing cards.
+	if _, err := v.UpsertCard(Card{
+		Project: loserProj, TopicKey: "ui/new-gate", Type: TypeRule,
+		Title: "全新商用门禁规则", Conclusion: "不应残留孤儿文件",
+	}, false, now.Add(time.Minute)); err == nil || !strings.Contains(err.Error(), "DUP-CROSS-1") {
+		t.Fatalf("expected descriptive duplicate ID error naming DUP-CROSS-1, got: %v", err)
+	}
+	afterEntries, err := os.ReadDir(filepath.Join(v.projectBaseDir(loserProj), "cards"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(afterEntries) != len(beforeEntries) {
+		t.Fatalf("UpsertCard left orphan files after sync failure: before=%d after=%d", len(beforeEntries), len(afterEntries))
+	}
+	if _, err := v.UpsertCard(Card{
+		Project: loserProj, TopicKey: "ui/existing", Type: TypeRule,
+		Title: "现有个人规则卡", Conclusion: "尝试替代",
+	}, true, now.Add(2*time.Minute)); err == nil || !strings.Contains(err.Error(), "DUP-CROSS-1") {
+		t.Fatalf("expected supersede in conflicting project to fail with DUP-CROSS-1, got: %v", err)
+	}
+	if _, err := os.Stat(personalExisting.FilePath); err != nil {
+		t.Fatalf("existing card should not be archived when pre-sync fails: %v", err)
+	}
+	if archEntries, err := os.ReadDir(filepath.Join(v.projectBaseDir(loserProj), "archive")); err == nil && len(archEntries) != 0 {
+		t.Fatalf("archive should remain empty on failed supersede, got %d files", len(archEntries))
+	}
+
+	// 2. Same-project cards/ vs archive/ duplicate ID: active card must win and stay stable.
+	sameActive, err := v.UpsertCard(Card{
+		ID: "DUP-ARCH-1", Project: "demo", TopicKey: "arch/same",
+		Type: TypeDecision, Title: "活跃架构决策", Conclusion: "当前生效版本",
+	}, false, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	archCopy := filepath.Join(v.projectBaseDir("demo"), "archive", filepath.Base(sameActive.FilePath))
+	if err := os.MkdirAll(filepath.Dir(archCopy), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(archCopy, []byte("---\nid: DUP-ARCH-1\nproject: demo\ntopic_key: arch/same\ntype: decision\nstatus: superseded\nmaturity: confirmed\nupdated_at: \"2026-12-20T08:00:00Z\"\n---\n\n# 历史归档版本\n\n## 要点\n- [结论] 旧归档版本\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	if changed, err := v.Sync(); err != nil || changed != 0 {
+		t.Fatalf("same-project cards/archive duplicate should not flip-flop: changed=%d err=%v", changed, err)
+	}
+	var status, rel string
+	if err := v.db.QueryRow(`SELECT status, rel_path FROM cards WHERE id = ?`, "DUP-ARCH-1").Scan(&status, &rel); err != nil {
+		t.Fatal(err)
+	}
+	if status != string(StatusActive) || !strings.Contains(rel, "/cards/") {
+		t.Fatalf("expected active cards/ file to win over archive/, got status=%q rel=%q", status, rel)
+	}
+	if _, err := v.UpsertCard(Card{
+		Project: "demo", TopicKey: "arch/other", Type: TypeDecision,
+		Title: "同项目其他新卡", Conclusion: "应允许正常写入",
+	}, false, now.Add(3*time.Minute)); err != nil {
+		t.Fatalf("same-project archive shadow should not block unrelated writes: %v", err)
+	}
+	// Simulate legacy DB state where archive/ had evicted cards/ before this fix:
+	// Sync must restore active cards/ over archive/ and stay stable.
+	if _, err := v.db.Exec(`UPDATE cards SET status = 'superseded', rel_path = ? WHERE id = ?`,
+		"projects/demo/archive/"+filepath.Base(sameActive.FilePath), "DUP-ARCH-1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	if err := v.db.QueryRow(`SELECT status, rel_path FROM cards WHERE id = ?`, "DUP-ARCH-1").Scan(&status, &rel); err != nil {
+		t.Fatal(err)
+	}
+	if status != string(StatusActive) || !strings.Contains(rel, "/cards/") {
+		t.Fatalf("expected Sync to restore active cards/ over stale archive row, got status=%q rel=%q", status, rel)
+	}
+
+	// 3. HealthCheck surfaces both cross-project and cards/archive duplicate IDs.
+	hr, err := v.HealthCheck(14, now.Add(4*time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hr.DuplicateIDs) != 2 ||
+		!strings.Contains(strings.Join(hr.DuplicateIDs, "\n"), "DUP-CROSS-1") ||
+		!strings.Contains(strings.Join(hr.DuplicateIDs, "\n"), "DUP-ARCH-1") {
+		t.Fatalf("expected HealthCheck DuplicateIDs to report DUP-CROSS-1 and DUP-ARCH-1, got: %v", hr.DuplicateIDs)
+	}
+
+	// 4. After removing both duplicate files, HealthCheck clears and loserProj writes succeed.
+	if err := os.Remove(dupPersonal); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(archCopy); err != nil {
+		t.Fatal(err)
+	}
+	hrAfter, err := v.HealthCheck(14, now.Add(5*time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hrAfter.DuplicateIDs) != 0 {
+		t.Fatalf("expected 0 DuplicateIDs after cleanup, got: %v", hrAfter.DuplicateIDs)
+	}
+	if _, err := v.UpsertCard(Card{
+		Project: loserProj, TopicKey: "ui/new-gate", Type: TypeRule,
+		Title: "全新商用门禁规则", Conclusion: "清理重复后应成功写入",
+	}, false, now.Add(6*time.Minute)); err != nil {
+		t.Fatalf("expected UpsertCard in %s to succeed after duplicate cleanup: %v", loserProj, err)
+	}
+
+	// 5. Project named "archive" must not misclassify its cards/ as archive/.
+	archProjCard, err := v.UpsertCard(Card{
+		ID: "ARCH-PROJ-1", Project: "archive", TopicKey: "rule/active",
+		Type: TypeRule, Title: "名为 archive 的项目活跃卡", Conclusion: "活跃结论",
+	}, false, now.Add(7*time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	archProjDup := filepath.Join(v.projectBaseDir("archive"), "archive", filepath.Base(archProjCard.FilePath))
+	if err := os.WriteFile(archProjDup, []byte("---\nid: ARCH-PROJ-1\nproject: archive\ntopic_key: rule/active\ntype: rule\nstatus: superseded\nmaturity: confirmed\nupdated_at: \"2026-12-20T08:00:00Z\"\n---\n\n# 旧归档\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.UpsertCard(Card{
+		Project: "archive", TopicKey: "rule/second", Type: TypeRule,
+		Title: "archive 项目第二张卡", Conclusion: "不应误判活跃卡为归档",
+	}, false, now.Add(8*time.Minute)); err != nil {
+		t.Fatalf("project named archive should keep active cards/ distinct from archive/: %v", err)
+	}
+	if err := v.db.QueryRow(`SELECT status, rel_path FROM cards WHERE id = ?`, "ARCH-PROJ-1").Scan(&status, &rel); err != nil {
+		t.Fatal(err)
+	}
+	if status != string(StatusActive) || rel != "projects/archive/cards/"+filepath.Base(archProjCard.FilePath) {
+		t.Fatalf("project named archive misclassified: status=%q rel=%q", status, rel)
+	}
+}

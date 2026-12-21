@@ -1287,6 +1287,14 @@ func runReportTo(args []string, out io.Writer) error {
 			fmt.Fprintf(out, "      * %s [%s/%s] %s\n", e.TS.Format("01-02 15:04"), e.Kind, e.Project, e.Error)
 		}
 	}
+	if len(hr.DuplicateIDs) == 0 {
+		fmt.Fprintf(out, "  - 重复卡片 ID：无\n")
+	} else {
+		fmt.Fprintf(out, "  - 重复卡片 ID（需清理冗余文件，%d 组）：\n", len(hr.DuplicateIDs))
+		for _, d := range hr.DuplicateIDs {
+			fmt.Fprintf(out, "      * %s\n", d)
+		}
+	}
 	if len(hr.DuplicateTitles) == 0 {
 		fmt.Fprintf(out, "  - 重复标题卡：无\n")
 	} else {

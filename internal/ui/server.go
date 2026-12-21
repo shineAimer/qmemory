@@ -155,6 +155,9 @@ func (s *Server) input() (dashboard.Input, error) {
 	for i, p := range in.Health.Projects {
 		in.Health.Projects[i].Project = clean(p.Project)
 	}
+	for i, dup := range in.Health.DuplicateIDs {
+		in.Health.DuplicateIDs[i] = clean(dup)
+	}
 	for i, title := range in.Health.DuplicateTitles {
 		in.Health.DuplicateTitles[i] = clean(title)
 	}

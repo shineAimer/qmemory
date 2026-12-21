@@ -345,7 +345,7 @@ func (v *Vault) syncProjectsNoFlock(projects ...string) (int, error) {
 	return v.syncIndexNoFlock(false, sanitizeScope(projects)...)
 }
 
-func (v *Vault) syncIndexNoFlock(forceRebuild bool, projects ...string) (int, error) {
+func (v *Vault) collectDiskCardsLocked(projects ...string) ([]diskCardMeta, map[string]bool, error) {
 	var found []diskCardMeta
 	touchedProjects := make(map[string]bool)
 
@@ -412,47 +412,77 @@ func (v *Vault) syncIndexNoFlock(forceRebuild bool, projects ...string) (int, er
 		for _, project := range projects {
 			dir := v.projectBaseDir(project)
 			if st, err := os.Lstat(dir); err == nil && !st.IsDir() {
-				return 0, ErrAccessDenied
+				return nil, nil, ErrAccessDenied
 			} else if err != nil && !os.IsNotExist(err) {
-				return 0, err
+				return nil, nil, err
 			}
 			if err := collectProject(project, dir); err != nil {
-				return 0, err
+				return nil, nil, err
 			}
 		}
 	} else {
 		if err := collectProject("personal", filepath.Join(v.root, "personal")); err != nil {
-			return 0, err
+			return nil, nil, err
 		}
 		projRoot := filepath.Join(v.root, "projects")
 		entries, err := os.ReadDir(projRoot)
 		if err != nil && !os.IsNotExist(err) {
-			return 0, err
+			return nil, nil, err
 		}
 		for _, e := range entries {
 			if e.IsDir() && e.Type()&fs.ModeSymlink == 0 {
 				pSlug := SanitizeProjectSlug(e.Name())
 				if err := collectProject(pSlug, filepath.Join(projRoot, e.Name())); err != nil {
-					return 0, err
+					return nil, nil, err
 				}
 			}
 		}
 	}
+	return found, touchedProjects, nil
+}
+
+func (v *Vault) writeTouchedIndexesLocked(touchedProjects map[string]bool, force bool) error {
+	var firstErr error
+	for proj, changed := range touchedProjects {
+		if !changed && !force {
+			continue
+		}
+		if err := v.writeProjectIndexLocked(proj); err != nil && firstErr == nil {
+			firstErr = fmt.Errorf("write INDEX.md for %s: %w", proj, err)
+		}
+	}
+	return firstErr
+}
+
+func (v *Vault) syncIndexNoFlock(forceRebuild bool, projects ...string) (int, error) {
+	changed, touchedProjects, rebuild, err := v.syncDBNoFlock(forceRebuild, projects...)
+	if err != nil {
+		return 0, err
+	}
+	return changed, v.writeTouchedIndexesLocked(touchedProjects, rebuild)
+}
+
+func (v *Vault) syncDBNoFlock(forceRebuild bool, projects ...string) (int, map[string]bool, bool, error) {
+	found, touchedProjects, err := v.collectDiskCardsLocked(projects...)
+	if err != nil {
+		return 0, nil, false, err
+	}
+	scoped := len(projects) > 0
 
 	// Open immediate write transaction BEFORE reading existing snapshot to eliminate cross-process TOCTOU window
 	tx, err := v.db.Begin()
 	if err != nil {
-		return 0, err
+		return 0, nil, false, err
 	}
 	defer tx.Rollback()
 	current, err := tokenizerCurrent(tx)
 	if err != nil {
-		return 0, err
+		return 0, nil, false, err
 	}
 	rebuild := forceRebuild || !current
 	if scoped && rebuild {
 		// A global tokenizer migration requires a complete disk snapshot.
-		return 0, errors.New("tokenizer changed: run a full sync before writing")
+		return 0, nil, false, errors.New("tokenizer changed: run a full sync before writing")
 	}
 	if rebuild {
 		// Change the tokenizer, derived rows and version atomically. Neither
@@ -464,10 +494,10 @@ DELETE FROM cards;
 CREATE VIRTUAL TABLE chunks_fts USING fts5(
 	title_tokens, body_tokens, tokenize="unicode61 tokenchars '_-.'"
 );`); err != nil {
-			return 0, fmt.Errorf("rebuild index (ensure built with -tags sqlite_fts5): %w", err)
+			return 0, nil, false, fmt.Errorf("rebuild index (ensure built with -tags sqlite_fts5): %w", err)
 		}
 		if _, err := tx.Exec(`INSERT OR REPLACE INTO index_meta(key,value) VALUES ('tokenizer_version',?)`, tokenizerVersion); err != nil {
-			return 0, err
+			return 0, nil, false, err
 		}
 	}
 
@@ -489,19 +519,19 @@ CREATE VIRTUAL TABLE chunks_fts USING fts5(
 	}
 	rows, err := tx.Query(query, args...)
 	if err != nil {
-		return 0, err
+		return 0, nil, false, err
 	}
 	for rows.Next() {
 		var rel string
 		var m dbMeta
 		if err := rows.Scan(&m.id, &m.project, &rel, &m.mtimeNS, &m.size, &m.sha256); err != nil {
 			_ = rows.Close()
-			return 0, err
+			return 0, nil, false, err
 		}
 		existing[rel] = m
 	}
 	if err := rows.Err(); err != nil {
-		return 0, err
+		return 0, nil, false, err
 	}
 
 	// Release IDs of vanished paths before inserting replacements in this
@@ -515,7 +545,7 @@ CREATE VIRTUAL TABLE chunks_fts USING fts5(
 	for rel, ex := range existing {
 		if !seenRel[rel] {
 			if err := deleteCardByIDTx(tx, ex.id); err != nil {
-				return 0, err
+				return 0, nil, false, err
 			}
 			touchedProjects[ex.project] = true
 			changed++
@@ -528,16 +558,14 @@ CREATE VIRTUAL TABLE chunks_fts USING fts5(
 		}
 		rawBytes, readErr := os.ReadFile(f.absPath)
 		if readErr != nil {
-			err = readErr
-			return 0, err
+			return 0, nil, false, readErr
 		}
 		sum := sha256.Sum256(rawBytes)
 		hashHex := hex.EncodeToString(sum[:])
 
 		if ex, ok := existing[f.relPath]; ok && ex.sha256 == hashHex {
 			if _, execErr := tx.Exec(`UPDATE cards SET mtime_ns = ?, file_size = ? WHERE rel_path = ?`, f.mtimeNS, f.size, f.relPath); execErr != nil {
-				err = execErr
-				return 0, err
+				return 0, nil, false, execErr
 			}
 			continue
 		}
@@ -553,28 +581,20 @@ CREATE VIRTUAL TABLE chunks_fts USING fts5(
 			card.UpdatedAt = time.Unix(0, f.mtimeNS).UTC().Format(time.RFC3339)
 		}
 
-		if upsertErr := indexCardTx(tx, card, f.relPath, f.mtimeNS, f.size, hashHex, scoped); upsertErr != nil {
-			err = upsertErr
-			return 0, err
+		indexed, upsertErr := indexCardTx(tx, card, f.relPath, f.inArch, f.mtimeNS, f.size, hashHex, scoped, seenRel)
+		if upsertErr != nil {
+			return 0, nil, false, upsertErr
 		}
-		touchedProjects[f.project] = true
-		changed++
+		if indexed {
+			touchedProjects[f.project] = true
+			changed++
+		}
 	}
 
 	if err = tx.Commit(); err != nil {
-		return 0, err
+		return 0, nil, false, err
 	}
-
-	var firstErr error
-	for proj, changed := range touchedProjects {
-		if !changed && !rebuild {
-			continue
-		}
-		if err := v.writeProjectIndexLocked(proj); err != nil && firstErr == nil {
-			firstErr = fmt.Errorf("write INDEX.md for %s: %w", proj, err)
-		}
-	}
-	return changed, firstErr
+	return changed, touchedProjects, rebuild, nil
 }
 
 func deleteCardByIDTx(tx *sql.Tx, cardID string) error {
@@ -605,19 +625,59 @@ func deleteCardByIDTx(tx *sql.Tx, cardID string) error {
 	return err
 }
 
-func indexCardTx(tx *sql.Tx, c *Card, relPath string, mtimeNS, size int64, sha string, scoped bool) error {
-	// Clean any old row sharing ID or rel_path
-	var oldIDs []string
-	query := `SELECT id FROM cards WHERE (id = ? OR rel_path = ?)`
-	args := []any{c.ID, relPath}
-	if scoped {
-		// A duplicate ID from another project must fail INSERT, never evict it.
-		query += " AND project = ?"
-		args = append(args, c.Project)
+func isArchiveRelPath(project, rel string) bool {
+	if project == "personal" {
+		return strings.HasPrefix(rel, "personal/archive/")
 	}
-	rows, err := tx.Query(query, args...)
+	return strings.HasPrefix(rel, "projects/"+project+"/archive/")
+}
+
+func indexCardTx(tx *sql.Tx, c *Card, relPath string, inArch bool, mtimeNS, size int64, sha string, scoped bool, seenRel map[string]bool) (bool, error) {
+	// Check if another path already owns c.ID before mutating any row.
+	var ownerProject, ownerRel string
+	ownerErr := tx.QueryRow(`SELECT project, rel_path FROM cards WHERE id = ? AND rel_path <> ?`, c.ID, relPath).Scan(&ownerProject, &ownerRel)
+	if ownerErr != nil && !errors.Is(ownerErr, sql.ErrNoRows) {
+		return false, ownerErr
+	}
+	if ownerErr == nil {
+		ownerInArch := isArchiveRelPath(ownerProject, ownerRel)
+		if scoped {
+			if ownerProject != c.Project {
+				return false, fmt.Errorf("duplicate card ID %q at %s conflicts with %s (project %s)", c.ID, relPath, ownerRel, ownerProject)
+			}
+			if inArch && !ownerInArch {
+				// Keep the active cards/ file indexed rather than letting a duplicate archive shadow evict it.
+				return false, nil
+			}
+			if !inArch && ownerInArch {
+				if err := deleteCardByIDTx(tx, c.ID); err != nil {
+					return false, err
+				}
+			} else {
+				return false, fmt.Errorf("duplicate card ID %q at %s conflicts with %s (project %s)", c.ID, relPath, ownerRel, ownerProject)
+			}
+		} else if seenRel[ownerRel] {
+			// Full sync with two live files sharing an ID: active cards/ beats archive/,
+			// otherwise keep the existing owner deterministically so repeated syncs do not flip-flop.
+			if !inArch && ownerInArch {
+				if err := deleteCardByIDTx(tx, c.ID); err != nil {
+					return false, err
+				}
+			} else {
+				return false, nil
+			}
+		} else {
+			if err := deleteCardByIDTx(tx, c.ID); err != nil {
+				return false, err
+			}
+		}
+	}
+
+	// Clean any old row at the same rel_path (e.g., in-place edit or frontmatter ID change).
+	var oldIDs []string
+	rows, err := tx.Query(`SELECT id FROM cards WHERE rel_path = ?`, relPath)
 	if err != nil {
-		return err
+		return false, err
 	}
 	for rows.Next() {
 		var id string
@@ -628,7 +688,7 @@ func indexCardTx(tx *sql.Tx, c *Card, relPath string, mtimeNS, size int64, sha s
 	_ = rows.Close()
 	for _, id := range oldIDs {
 		if err := deleteCardByIDTx(tx, id); err != nil {
-			return err
+			return false, err
 		}
 	}
 
@@ -643,7 +703,7 @@ INSERT INTO cards (
 		c.UpdatedAt, relPath, mtimeNS, size, sha,
 	)
 	if err != nil {
-		return err
+		return false, err
 	}
 
 	titleTokens := TokenizeForFTS(c.Title + " " + c.TopicKey + " " + strings.Join(c.Tags, " ") + " " + c.ID)
@@ -655,19 +715,19 @@ INSERT INTO cards (
 		res, err := tx.Exec(`INSERT INTO chunks (card_id, project, status, heading, content) VALUES (?, ?, ?, ?, ?)`,
 			c.ID, c.Project, string(c.Status), ch.Heading, ch.Content)
 		if err != nil {
-			return err
+			return false, err
 		}
 		rowid, err := res.LastInsertId()
 		if err != nil {
-			return err
+			return false, err
 		}
 		bodyTokens := TokenizeForFTS(ch.Heading + " " + ch.Content)
 		if _, err := tx.Exec(`INSERT INTO chunks_fts (rowid, title_tokens, body_tokens) VALUES (?, ?, ?)`,
 			rowid, titleTokens, bodyTokens); err != nil {
-			return err
+			return false, err
 		}
 	}
-	return nil
+	return true, nil
 }
 
 // ActiveCards returns active cards for a single project ordered by updated_at desc.
@@ -943,7 +1003,14 @@ func (v *Vault) MoveCard(cardID, targetProject string, now time.Time) (*Card, er
 	if err := os.Remove(card.FilePath); err != nil {
 		return nil, errors.Join(err, os.Remove(dest))
 	}
-	if _, err := v.syncProjectsNoFlock(card.Project, target); err != nil {
+	_, postTouched, rebuild, err := v.syncDBNoFlock(false, card.Project, target)
+	if err != nil {
+		if restoreErr := writeFileAtomic(card.FilePath, []byte(raw), 0600); restoreErr == nil {
+			_ = os.Remove(dest)
+		}
+		return nil, err
+	}
+	if err := v.writeTouchedIndexesLocked(postTouched, rebuild); err != nil {
 		return nil, err
 	}
 	result := ParseCardMarkdown(md, cardID, target)
@@ -1198,15 +1265,25 @@ func (v *Vault) UpsertCard(in Card, supersede bool, now time.Time) (*Card, error
 		return nil, err
 	}
 
+	// Reconcile the target project's DB index BEFORE mutating any Markdown files on disk
+	// so manual edits are reflected in matching/dedup and pre-existing ID conflicts fail
+	// cleanly without leaving orphan files or prematurely archived cards.
+	preChanged, preTouched, _, err := v.syncDBNoFlock(false, in.Project)
+	if err != nil {
+		return nil, err
+	}
+	flushedPreIndex := false
+	defer func() {
+		if preChanged > 0 && !flushedPreIndex {
+			_ = v.writeTouchedIndexesLocked(preTouched, false)
+		}
+	}()
+
 	var existID, existRel, oldAbs string
 	targetID := strings.TrimSpace(in.TargetSupersedeID)
 	in.TargetSupersedeID = ""
-	err := sql.ErrNoRows
+	err = sql.ErrNoRows
 	if supersede && targetID != "" && !isProfileTopic(in.TopicKey) {
-		// Account for edits (including a move into profile/*) since extraction.
-		if _, err := v.syncProjectsNoFlock(in.Project); err != nil {
-			return nil, err
-		}
 		err = v.db.QueryRow(`SELECT id, rel_path FROM cards
 			WHERE project = ? AND id = ? AND status = 'active'
 			AND topic_key <> 'profile' AND topic_key NOT LIKE 'profile/%'`,
@@ -1252,7 +1329,8 @@ func (v *Vault) UpsertCard(in Card, supersede bool, now time.Time) (*Card, error
 	hasExisting := oldAbs != ""
 
 	if hasExisting && !supersede {
-		if oldRaw, readErr := os.ReadFile(oldAbs); readErr == nil {
+		oldRaw, readErr := os.ReadFile(oldAbs)
+		if readErr == nil {
 			oldCard := ParseCardMarkdown(string(oldRaw), existID, in.Project)
 			in.ID = oldCard.ID
 			if oldCard.ValidFrom != "" {
@@ -1285,7 +1363,18 @@ func (v *Vault) UpsertCard(in Card, supersede bool, now time.Time) (*Card, error
 		if err := writeFileAtomic(targetAbs, []byte(md), 0o600); err != nil {
 			return nil, err
 		}
-		if _, err := v.syncProjectsNoFlock(in.Project); err != nil {
+		_, postTouched, rebuild, err := v.syncDBNoFlock(false, in.Project)
+		if err != nil {
+			if readErr == nil {
+				_ = writeFileAtomic(targetAbs, oldRaw, 0o600)
+			}
+			return nil, err
+		}
+		for proj, ch := range preTouched {
+			postTouched[proj] = postTouched[proj] || ch
+		}
+		flushedPreIndex = true
+		if err := v.writeTouchedIndexesLocked(postTouched, rebuild); err != nil {
 			return nil, err
 		}
 		in.FilePath = targetAbs
@@ -1313,6 +1402,8 @@ func (v *Vault) UpsertCard(in Card, supersede bool, now time.Time) (*Card, error
 	}
 
 	action := "created"
+	var archivedOldRaw []byte
+	var archivedPath string
 	if hasExisting && supersede {
 		action = "superseded"
 		oldRaw, err := os.ReadFile(oldAbs)
@@ -1335,8 +1426,11 @@ func (v *Vault) UpsertCard(in Card, supersede bool, now time.Time) (*Card, error
 			return nil, err
 		}
 		if err := os.Remove(oldAbs); err != nil {
+			_ = os.Remove(archPath)
 			return nil, err
 		}
+		archivedOldRaw = oldRaw
+		archivedPath = archPath
 		in.Supersedes = existID
 	}
 
@@ -1344,9 +1438,28 @@ func (v *Vault) UpsertCard(in Card, supersede bool, now time.Time) (*Card, error
 	in.RawBody = ParseCardMarkdown(md, in.ID, in.Project).RawBody
 	targetAbs := filepath.Join(cardsDir, SafeFilename(in.ID, in.TopicKey))
 	if err := writeFileAtomic(targetAbs, []byte(md), 0o600); err != nil {
+		if archivedPath != "" {
+			if restoreErr := writeFileAtomic(oldAbs, archivedOldRaw, 0o600); restoreErr == nil {
+				_ = os.Remove(archivedPath)
+			}
+		}
 		return nil, err
 	}
-	if _, err := v.syncProjectsNoFlock(in.Project); err != nil {
+	_, postTouched, rebuild, err := v.syncDBNoFlock(false, in.Project)
+	if err != nil {
+		_ = os.Remove(targetAbs)
+		if archivedPath != "" {
+			if restoreErr := writeFileAtomic(oldAbs, archivedOldRaw, 0o600); restoreErr == nil {
+				_ = os.Remove(archivedPath)
+			}
+		}
+		return nil, err
+	}
+	for proj, ch := range preTouched {
+		postTouched[proj] = postTouched[proj] || ch
+	}
+	flushedPreIndex = true
+	if err := v.writeTouchedIndexesLocked(postTouched, rebuild); err != nil {
 		return nil, err
 	}
 	in.FilePath = targetAbs
@@ -2063,6 +2176,7 @@ func (v *Vault) countFailedHooksLocked() (int, error) {
 type HealthReport struct {
 	SyncedDrift     int           `json:"synced_drift"`
 	StaleDiscussed  []Card        `json:"stale_discussed,omitempty"`
+	DuplicateIDs    []string      `json:"duplicate_ids,omitempty"`
 	DuplicateTitles []string      `json:"duplicate_titles,omitempty"`
 	ActiveRules     []Card        `json:"active_rules,omitempty"`
 	Projects        []ProjectStat `json:"projects,omitempty"`
@@ -2070,7 +2184,72 @@ type HealthReport struct {
 	FailedHooks     int           `json:"failed_hooks"`
 }
 
-// HealthCheck syncs Markdown files and detects stale discussed cards, duplicate active titles, and active rules.
+func (v *Vault) findDuplicateCardIDsLocked() ([]string, error) {
+	found, _, err := v.collectDiskCardsLocked()
+	if err != nil {
+		return nil, err
+	}
+	type indexedMeta struct {
+		id      string
+		mtimeNS int64
+		size    int64
+	}
+	indexedByRel := make(map[string]indexedMeta)
+	rows, err := v.db.Query(`SELECT rel_path, id, mtime_ns, file_size FROM cards`)
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var rel string
+		var m indexedMeta
+		if err := rows.Scan(&rel, &m.id, &m.mtimeNS, &m.size); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		indexedByRel[rel] = m
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, err
+	}
+	_ = rows.Close()
+
+	byID := make(map[string][]string, len(found))
+	for _, f := range found {
+		var id string
+		if m, ok := indexedByRel[f.relPath]; ok && m.mtimeNS == f.mtimeNS && m.size == f.size {
+			id = m.id
+		} else {
+			raw, readErr := os.ReadFile(f.absPath)
+			if readErr != nil {
+				continue
+			}
+			fallbackID := strings.TrimSuffix(filepath.Base(f.absPath), filepath.Ext(f.absPath))
+			clean, _ := ingest.Redact(string(raw))
+			id = ParseCardMarkdown(clean, fallbackID, f.project).ID
+		}
+		if id != "" {
+			byID[id] = append(byID[id], f.relPath)
+		}
+	}
+	var out []string
+	for id, paths := range byID {
+		if len(paths) < 2 {
+			continue
+		}
+		sort.Strings(paths)
+		cleanID, _ := ingest.Redact(id)
+		cleanPaths := make([]string, len(paths))
+		for i, p := range paths {
+			cleanPaths[i], _ = ingest.Redact(p)
+		}
+		out = append(out, fmt.Sprintf("%s (%s)", cleanID, strings.Join(cleanPaths, " vs ")))
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+// HealthCheck syncs Markdown files and detects stale discussed cards, duplicate IDs, duplicate active titles, and active rules.
 func (v *Vault) HealthCheck(staleDiscussedDays int, now time.Time) (*HealthReport, error) {
 	if staleDiscussedDays <= 0 {
 		staleDiscussedDays = 14
@@ -2086,6 +2265,10 @@ func (v *Vault) HealthCheck(staleDiscussedDays int, now time.Time) (*HealthRepor
 	}
 
 	rep := &HealthReport{SyncedDrift: drift}
+	rep.DuplicateIDs, err = v.findDuplicateCardIDsLocked()
+	if err != nil {
+		return nil, err
+	}
 	rep.FailedHooks, err = v.countFailedHooksLocked()
 	if err != nil {
 		return nil, err
