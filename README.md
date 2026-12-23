@@ -48,8 +48,10 @@ flowchart LR
 3. **低成本“四问”提炼 + DeepSeek 强弱模型分级兜底**
    - 仅沉淀 **决策（`decision`）、排障根因（`bugfix`）、用户纠正（`correction`）、硬性规则（`rule`）**，常规小操作自动跳过。
    - **分级兜底（`QMEMORY_MERGE_MODEL`）**：日常 90% 会话走极低成本轻量模型（如 `deepseek-flash`）；首次遇到畸形 JSON 解析失败或高风险 `supersede` 规则替代时，自动升档调用 `QMEMORY_MERGE_MODEL`（如 `deepseek/deepseek-v4-pro` 或 `deepseek-chat`）兜底/复核；网络异常自动进入 `failed_hooks` 队列，可用 `qmemory retry` 零丢失补跑。
-4. **中文友好的 FTS5 检索与生命周期治理**
+4. **中文友好的 FTS5 检索、任务主动召回与生命周期治理**
    - 支持中英文混合分词、下划线/驼峰标识符变体联合索引（如查 `storedcard` 命中 `stored_card`）、常见错误词别名与 SQL 窗口函数按卡去重。
+   - **任务感知主动召回（`qmemory recall`）**：支持 CLI 与 `UserPromptSubmit` 钩子模式（无锁只读毫秒级返回，闲聊自动静音），按项目权重、成熟度与类型重排输出 Top 3–5 条精简记忆；L1 `INDEX.md` 按成熟度（`verified > implemented > confirmed > discussed`）优先展示，防止未验证草稿挤占核心红线。
+   - **长会话增量提炼与双端扫描（`qmemory scan`）**：按 `last_turn_count` 水位线仅提炼新增轮次、自动抑制无实质变化的重复 `refine`（含数字与极性词校验防误吞）；支持 WSL + Windows Codex 增量会话扫描与子代理过滤，`qmemory report` 分客户端/分项目展示命中率与健康体检（含重复 ID 检测）。
    - 内置 `qmemory gc`（默认只读预览，支持按精确 ID 晋升或可逆隔离超期草稿）与 `qmemory report --html`（单文件零外链离线知识看板）。
 
 ---
@@ -145,9 +147,11 @@ qmemory init --apply
 qmemory init
 qmemory init --apply --client claude,codex,cursor
 
-# 2. 只读盘点本机存量历史会话与按时间正序回填
+# 2. 只读盘点本机存量历史会话、按时间正序回填或增量扫描 Codex 会话
 qmemory backfill --dry-run
 qmemory backfill --project acme-app --limit 30
+qmemory scan --source codex --since 24h --min-age 45s --dry-run
+qmemory scan --source codex --since 24h --min-age 45s
 
 # 3. 重放因网关超时或模型异常暂存的失败 Hook 会话
 qmemory retry --dry-run
@@ -163,8 +167,9 @@ qmemory move <CARD_ID> --to <target-project>
 qmemory sync
 qmemory sync --rebuild
 
-# 6. 在指定工作目录权限范围内检索与读取知识卡
+# 6. 在指定工作目录权限范围内检索、按任务意图主动召回与读取知识卡
 qmemory search --cwd /workspace/acme-app "支付规则"
+qmemory recall --cwd /workspace/acme-app "排查支付退款权限与冻结逻辑"
 qmemory read --cwd /workspace/acme-app --history <CARD_ID>
 
 # 7. 查看知识库统计、健康体检、修复自引用断链、离线 HTML 看板或本地交互 UI
@@ -175,8 +180,8 @@ qmemory report --days 7 --cwd /workspace/acme-app --json
 qmemory report --days 7 --html --out /tmp/qmemory-dashboard.html
 qmemory ui --addr 127.0.0.1:8787
 
-# 8. 启动按 CWD 硬隔离的 stdio MCP 服务
-qmemory mcp
+# 8. 启动按 CWD 硬隔离的 stdio MCP 服务（可选 --client 标记客户端来源）
+qmemory mcp --client codex-wsl
 ```
 
 ### Windows 桌面客户端跨端共享 WSL 知识库示例（`config.toml`）
@@ -184,7 +189,7 @@ qmemory mcp
 ```toml
 [mcp_servers.qmemory]
 command = 'C:\Windows\System32\wsl.exe'
-args = ["-d", "Ubuntu-24.04", "--", "/home/<wsl-user>/.local/bin/qmemory", "mcp"]
+args = ["-d", "Ubuntu-24.04", "--", "/home/<wsl-user>/.local/bin/qmemory", "mcp", "--client", "codex-win"]
 startup_timeout_sec = 30
 ```
 

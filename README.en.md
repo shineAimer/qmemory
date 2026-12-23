@@ -48,8 +48,10 @@ flowchart LR
 3. **4-Question Distillation + Tiered Model Escalation (`QMEMORY_MERGE_MODEL`)**
    - Captures only durable engineering knowledge (`decision`, `bugfix`, `correction`, `rule`) and skips routine chores.
    - Run 90% of sessions on an ultra-cheap fast model (e.g., `deepseek-flash`). When `QMEMORY_MERGE_MODEL` is set, malformed JSON outputs or high-risk `supersede` rule replacements automatically escalate to the stronger model; transient gateway failures land in `failed_hooks` for zero-loss replay via `qmemory retry`.
-4. **Code-Aware FTS5 Search, Card Lifecycle GC & Offline HTML Dashboard**
+4. **Code-Aware FTS5 Search, Prompt-Aware Recall, Incremental Distillation & Lifecycle GC**
    - Handles mixed CJK/English queries, snake_case/camelCase identifier variants (`storedcard` matches `stored_card`), error-code aliases, and SQL window-function per-card deduplication.
+   - **Prompt-Aware Recall (`qmemory recall`)**: Lock-free read-only Top 3–5 task matching for CLI and `UserPromptSubmit` hooks (silent on casual chat, maturity/type/project re-ranked), paired with maturity-first L1 `INDEX.md` sorting (`verified > implemented > confirmed > discussed`).
+   - **Incremental Watermark & Dual-Host Codex Scan (`qmemory scan`)**: Tracks per-session turn watermarks to distill only new turns, suppresses no-op `refine` churn (guarding numeric and polarity flips), filters Codex subagent rollouts, scans both WSL and Windows Codex sessions idempotently, and breaks down telemetry by client in `qmemory report`.
    - Includes `qmemory gc` (read-only plan by default; explicit `--promote` or reversible `--quarantine` by exact card ID) and `qmemory report --html` (self-contained offline HTML dashboard with evolution chains and live filtering).
 
 ---
@@ -132,15 +134,17 @@ Precedence: `QMEMORY_LLM_*` environment variables > `~/.local/share/qmemory/conf
 qmemory init     [--client all|claude|codex|cursor] [--apply] [--bin <path>] [--json]
 qmemory ui       [--addr 127.0.0.1:8787] [--days 7] [--stale-days 14] [--vault <dir>]
 qmemory backfill [--project <slug>] [--limit <n>] [--file <jsonl>] [--dry-run]
+qmemory scan     [--source codex|claude|antigravity|all] [--since 24h] [--min-age 45s] [--limit <n>] [--dry-run] [--vault <dir>]
 qmemory retry    [--project <slug>] [--limit <n>] [--dry-run] [--vault <dir>]
 qmemory gc       [--project <slug>] [--stale-days 14] [--promote <id> --maturity confirmed | --quarantine <id>] [--json]
 qmemory move     <card-id> --to <project> [--json] [--vault <dir>]
 qmemory search   [--cwd <dir>] [--limit <n>] [--archived] <query>
+qmemory recall   [--hook] [--cwd <dir>] [--client <name>] [--limit 3] [--max-runes 520] [--json] [prompt...]
 qmemory read     [--cwd <dir>] [--history] <card-id>
 qmemory sync     [--rebuild] [--vault <dir>]
 qmemory status   [--vault <dir>]
 qmemory report   [--days 7] [--stale-days 14] [--cwd <dir>] [--fix-links] [--json | --html] [--out <file>]
-qmemory mcp      [--cwd <dir>] [--vault <dir>]
+qmemory mcp      [--cwd <dir>] [--client <name>] [--vault <dir>]
 ```
 
 ## License
