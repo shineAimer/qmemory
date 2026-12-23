@@ -139,7 +139,15 @@ func (s *Server) buildInitializeInstructions() (string, int) {
 		b.WriteString("\n\n")
 		b.WriteString(idx)
 	}
-	return b.String(), len(idx)
+	shared := ""
+	if s.lockedProject != "personal" {
+		shared = s.vault.ReadPersonalRedlinesFast()
+		if shared != "" {
+			b.WriteString("\n\n")
+			b.WriteString(shared)
+		}
+	}
+	return b.String(), len(idx) + len(shared)
 }
 
 type rpcRequest struct {

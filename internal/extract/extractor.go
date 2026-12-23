@@ -222,7 +222,7 @@ func (e *Extractor) Extract(ctx context.Context, project string, rec *ingest.Ses
 		}
 		it.Title, _ = ingest.Redact(strings.TrimSpace(it.Title))
 		it.Excluded, _ = ingest.Redact(strings.TrimSpace(it.Excluded))
-		if store.IsProgressNoiseTitle(store.CardType(strings.ToLower(strings.TrimSpace(it.Type))), it.Title, it.Excluded) {
+		if store.IsProgressNoiseTitle(store.NormalizeCardType(it.Type), it.Title, it.Excluded) {
 			result.DroppedNoise++
 			continue
 		}
@@ -241,9 +241,15 @@ func (e *Extractor) Extract(ctx context.Context, project string, rec *ingest.Ses
 		it.Conclusion, _ = ingest.Redact(strings.TrimSpace(it.Conclusion))
 		it.Reason, _ = ingest.Redact(strings.TrimSpace(it.Reason))
 		it.Quote, _ = ingest.Redact(strings.TrimSpace(it.Quote))
-		for i := range it.Tags {
-			it.Tags[i], _ = ingest.Redact(strings.TrimSpace(it.Tags[i]))
+		var cleanTags []string
+		for _, tag := range it.Tags {
+			tag, _ = ingest.Redact(strings.TrimSpace(tag))
+			if tag == "" || store.HasPinnedTag([]string{tag}) {
+				continue
+			}
+			cleanTags = append(cleanTags, tag)
 		}
+		it.Tags = cleanTags
 		result.Items = append(result.Items, it)
 	}
 
@@ -313,7 +319,7 @@ const systemPrompt = `你是一个极度克制的软件工程长期知识提炼�
 
 严格纪律（违反即失败）：
 - 宁缺毋滥（Skip First）：常规改样式、普通读代码查状态、跑构建、一次性小操作、无定论闲聊，一律返回 {"action":"skip","brief":"...","items":[]}！绝不硬凑卡片！
-- 禁止提炼“某功能或模块已落地、已完成、已通过回归、排期顺延”等进度流水账，进度只写入 brief。
+- 禁止提炼“某功能或模块已落地、已完成、已补齐、已实测通过、已真机验证、已通过回归、排期顺延”等工作进度流水账，进度只写入 brief；只沉淀下次换会话或换项目仍会复用的经验教训、避坑根因与硬规范。
 - 禁止提炼“本次重构只用某模型”等临时单次调度指令，不得将其当成长期偏好或规则。
 - 克制粒度（防细碎卡膨胀）：
   * bugfix 仅沉淀跨会话仍可能复发、或揭示模块隐性契约/通用根因的问题；单次临时调试、微调拼写或同类局部修补不要另建新卡，优先对已有同模块 topic_key 做 mode="refine" 合并；

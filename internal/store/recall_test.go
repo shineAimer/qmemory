@@ -256,3 +256,61 @@ func TestProjectIndexPrefersMatureCards(t *testing.T) {
 		}
 	}
 }
+
+func TestPinnedCrossProjectRedlinesAndProgressNoiseFilter(t *testing.T) {
+	v := testVaultAt(t, t.TempDir())
+	now := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
+
+	// Newer verified card without pinned tag vs older confirmed card with pinned tag.
+	if _, err := v.UpsertCard(Card{
+		ID: "RUL-VER-1", Project: "personal", TopicKey: "ops/cleanup",
+		Type: TypeRule, Maturity: MaturityVerified, Title: "本机清理前先核对列表", Conclusion: "先核对再删",
+	}, false, now.Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.UpsertCard(Card{
+		ID: "RUL-PIN-1", Project: "personal", TopicKey: "ui/gates",
+		Type: TypeRule, Maturity: MaturityConfirmed, Tags: []string{"pinned", "ui"},
+		Title: "跨项目商用 UI 四条硬门禁", Conclusion: "统一组件与真实素材验收",
+	}, false, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.UpsertCard(Card{
+		ID: "RUL-DRAFT-1", Project: "personal", TopicKey: "draft/idea",
+		Type: TypeRule, Maturity: MaturityDiscussed, Tags: []string{"pinned"}, Title: "未确认草稿规则", Conclusion: "不应出现在跨项目红线",
+	}, false, now.Add(2*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+
+	idx := v.ReadProjectIndexFast("personal")
+	pinPos, verPos := strings.Index(idx, "[RUL-PIN-1]"), strings.Index(idx, "[RUL-VER-1]")
+	if pinPos < 0 || verPos < 0 || pinPos > verPos {
+		t.Fatalf("expected pinned card ahead of verified card in INDEX.md:\n%s", idx)
+	}
+	redlines := v.ReadPersonalRedlinesFast()
+	if !strings.Contains(redlines, "[RUL-PIN-1]") || !strings.Contains(redlines, "[RUL-VER-1]") || strings.Contains(redlines, "[RUL-DRAFT-1]") {
+		t.Fatalf("unexpected personal REDLINES.md:\n%s", redlines)
+	}
+	if strings.Index(redlines, "[RUL-PIN-1]") > strings.Index(redlines, "[RUL-VER-1]") {
+		t.Fatalf("expected pinned card first in REDLINES.md:\n%s", redlines)
+	}
+
+	// Pinning an existing unpinned card via UpsertCard must not be suppressed as unchanged.
+	pinnedUp, err := v.UpsertCard(Card{
+		Project: "personal", TopicKey: "ops/cleanup", Type: TypeRule, Maturity: MaturityVerified,
+		Tags: []string{"pinned"}, Title: "本机清理前先核对列表", Conclusion: "先核对再删",
+	}, false, now.Add(3*time.Hour))
+	if err != nil || pinnedUp.LastAction != "refined" {
+		t.Fatalf("expected adding pinned tag to refine card, got %+v err=%v", pinnedUp, err)
+	}
+
+	// Extended progress-report endings caught for decision without exclusions.
+	for _, noisy := range []string{"超时巡检与闭环已补齐", "列表三段对齐已实测通过", "相机重连已真机验证", "发布流水线已验证通过"} {
+		if !IsProgressNoiseTitle(TypeDecision, noisy, "") {
+			t.Errorf("expected progress noise for %q", noisy)
+		}
+		if IsProgressNoiseTitle(TypeRule, noisy, "") {
+			t.Errorf("must not drop rule %q", noisy)
+		}
+	}
+}

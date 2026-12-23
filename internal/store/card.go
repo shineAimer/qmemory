@@ -53,6 +53,7 @@ type Card struct {
 	Tags         []string     `json:"tags,omitempty"`
 	Sources      []string     `json:"sources,omitempty"`
 	UpdatedAt    string       `json:"updated_at"`
+	Pinned       bool         `json:"pinned,omitempty"`
 
 	// TargetSupersedeID is a request hint, never part of persisted history.
 	TargetSupersedeID string `yaml:"-" json:"-"`
@@ -154,9 +155,20 @@ func NormalizeCardType(s string) CardType {
 	}
 }
 
+// HasPinnedTag reports whether a card's tags mark it as pinned for priority L1 visibility.
+func HasPinnedTag(tags []string) bool {
+	for _, t := range tags {
+		switch strings.ToLower(strings.TrimSpace(t)) {
+		case "pinned", "pin", "置顶", "核心":
+			return true
+		}
+	}
+	return false
+}
+
 var progressReport = regexp.MustCompile(
-	`(已(全部|正式|顺利)?(落地|完成|上线|交付|完工|通过回归(测试)?|完成回归(测试)?)|回归(测试)?已?通过|排期已?顺延)` +
-		`([，,、 ]*(并|且)?已?(落地|完成|上线|通过回归(测试)?|回归(测试)?通过))*[。.!！]*$`)
+	`(已(全部|正式|顺利)?(落地|完成|上线|交付|完工|补齐|实测通过|真机验证|验证通过|通过回归(测试)?|完成回归(测试)?)|回归(测试)?已?通过|排期已?顺延)` +
+		`([，,、 ]*(并|且)?已?(落地|完成|上线|补齐|实测通过|真机验证|验证通过|通过回归(测试)?|回归(测试)?通过))*[。.!！]*$`)
 
 // IsProgressNoiseTitle recognizes completion reports only. A decision with
 // rationale, constraints or a rejected alternative is worth keeping.
@@ -421,6 +433,7 @@ func parseFrontmatter(fm string, c *Card) {
 			c.SupersededBy = v
 		case "tags":
 			c.Tags = parseYAMLList(v)
+			c.Pinned = HasPinnedTag(c.Tags)
 		case "sources":
 			c.Sources = parseYAMLList(v)
 		case "updated_at":

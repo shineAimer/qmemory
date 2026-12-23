@@ -213,7 +213,8 @@ CREATE TABLE IF NOT EXISTS cards (
 	rel_path TEXT NOT NULL UNIQUE,
 	mtime_ns INTEGER NOT NULL,
 	file_size INTEGER NOT NULL,
-	sha256 TEXT NOT NULL
+	sha256 TEXT NOT NULL,
+	pinned INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_cards_project_status ON cards(project, status);
 CREATE INDEX IF NOT EXISTS idx_cards_project_topic ON cards(project, topic_key, status);
@@ -260,6 +261,10 @@ CREATE TABLE IF NOT EXISTS failed_hooks (
 	if _, err := v.db.Exec(`ALTER TABLE ingested_sessions ADD COLUMN last_turn_count INTEGER NOT NULL DEFAULT 0`); err != nil &&
 		!strings.Contains(err.Error(), "duplicate column name: last_turn_count") {
 		return fmt.Errorf("migrate ingested_sessions: %w", err)
+	}
+	if _, err := v.db.Exec(`ALTER TABLE cards ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0`); err != nil &&
+		!strings.Contains(err.Error(), "duplicate column name: pinned") {
+		return fmt.Errorf("migrate cards pinned: %w", err)
 	}
 	current, err := tokenizerCurrent(v.db)
 	if err != nil {
@@ -699,15 +704,19 @@ func indexCardTx(tx *sql.Tx, c *Card, relPath string, inArch bool, mtimeNS, size
 		}
 	}
 
+	pinnedInt := 0
+	if c.Pinned || HasPinnedTag(c.Tags) {
+		pinnedInt = 1
+	}
 	_, err = tx.Exec(`
 INSERT INTO cards (
 	id, project, topic_key, type, status, maturity, title, summary,
 	valid_from, valid_until, supersedes, superseded_by, updated_at,
-	rel_path, mtime_ns, file_size, sha256
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+	rel_path, mtime_ns, file_size, sha256, pinned
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		c.ID, c.Project, c.TopicKey, string(c.Type), string(c.Status), string(c.Maturity),
 		c.Title, c.SummaryLine(), c.ValidFrom, c.ValidUntil, c.Supersedes, c.SupersededBy,
-		c.UpdatedAt, relPath, mtimeNS, size, sha,
+		c.UpdatedAt, relPath, mtimeNS, size, sha, pinnedInt,
 	)
 	if err != nil {
 		return false, err
@@ -758,7 +767,7 @@ func (v *Vault) ListCardsSnapshot(project string) ([]Card, error) {
 
 func (v *Vault) listCardsLocked(project string, activeOnly bool) ([]Card, error) {
 	query := `SELECT id, project, topic_key, type, status, maturity, title, summary,
- valid_from, valid_until, supersedes, superseded_by, updated_at, rel_path
+ valid_from, valid_until, supersedes, superseded_by, updated_at, rel_path, pinned
 FROM cards WHERE 1=1`
 	var args []any
 	if strings.TrimSpace(project) != "" {
@@ -777,9 +786,11 @@ FROM cards WHERE 1=1`
 	for rows.Next() {
 		var c Card
 		var rel string
-		if err := rows.Scan(&c.ID, &c.Project, &c.TopicKey, &c.Type, &c.Status, &c.Maturity, &c.Title, &c.Conclusion, &c.ValidFrom, &c.ValidUntil, &c.Supersedes, &c.SupersededBy, &c.UpdatedAt, &rel); err != nil {
+		var pinnedInt int
+		if err := rows.Scan(&c.ID, &c.Project, &c.TopicKey, &c.Type, &c.Status, &c.Maturity, &c.Title, &c.Conclusion, &c.ValidFrom, &c.ValidUntil, &c.Supersedes, &c.SupersededBy, &c.UpdatedAt, &rel, &pinnedInt); err != nil {
 			return nil, err
 		}
+		c.Pinned = pinnedInt != 0
 		if !activeOnly {
 			c.Summary = c.Conclusion
 		}
@@ -1367,6 +1378,7 @@ func (v *Vault) UpsertCard(in Card, supersede bool, now time.Time) (*Card, error
 		if readErr == nil {
 			oldCard := ParseCardMarkdown(string(oldRaw), existID, in.Project)
 			if oldCard.Type == in.Type && maturityRank(in.Maturity) <= maturityRank(oldCard.Maturity) &&
+				(!HasPinnedTag(in.Tags) || oldCard.Pinned) &&
 				sameCardText(in.Title, oldCard.Title, true) && sameCardText(in.Conclusion, oldCard.Conclusion, true) &&
 				!hasNewCardDetail(in.Reason, oldCard.Reason) && !hasNewCardDetail(in.Excluded, oldCard.Excluded) &&
 				(strings.TrimSpace(in.ExtraBody) == "" || strings.TrimSpace(in.ExtraBody) == oldCard.ExtraBody) {
@@ -1531,6 +1543,9 @@ func (v *Vault) writeProjectIndexLocked(project string) error {
 
 	sort.Slice(cards, func(i, j int) bool {
 		a, b := cards[i], cards[j]
+		if a.Pinned != b.Pinned {
+			return a.Pinned
+		}
 		if maturityRank(a.Maturity) != maturityRank(b.Maturity) {
 			return maturityRank(a.Maturity) > maturityRank(b.Maturity)
 		}
@@ -1602,7 +1617,56 @@ func (v *Vault) writeProjectIndexLocked(project string) error {
 		lines = lines[:last]
 	}
 
-	return writeFileAtomic(indexPath, []byte(header+strings.Join(lines, "")+footer), 0o600)
+	if err := writeFileAtomic(indexPath, []byte(header+strings.Join(lines, "")+footer), 0o600); err != nil {
+		return err
+	}
+	if project == "personal" {
+		return v.writePersonalRedlinesLocked(baseDir, cards)
+	}
+	return nil
+}
+
+// writePersonalRedlinesLocked writes a compact cross-project redlines snapshot (~380 runes)
+// so business-project MCP handshakes automatically surface pinned/confirmed personal rules.
+func (v *Vault) writePersonalRedlinesLocked(baseDir string, sortedCards []Card) error {
+	redPath := filepath.Join(baseDir, "REDLINES.md")
+	const budget = 380
+	const maxItems = 4
+	header := "## 跨项目通用红线（personal）\n"
+	used := utf8.RuneCountInString(header)
+	var lines []string
+	for _, c := range sortedCards {
+		if len(lines) >= maxItems {
+			break
+		}
+		if c.Type != TypeRule && c.Type != TypeCorrection {
+			continue
+		}
+		if maturityRank(c.Maturity) < maturityRank(MaturityConfirmed) {
+			continue
+		}
+		title, _ := ingest.Redact(c.Title)
+		summary, _ := ingest.Redact(c.Conclusion)
+		line := fmt.Sprintf("- [%s] %s：%s\n", c.ID, truncateRunes(title, 24), truncateRunes(summary, 42))
+		line, _ = ingest.Redact(line)
+		size := utf8.RuneCountInString(line)
+		if used+size > budget {
+			if len(lines) == 0 {
+				line = truncateRunes(line, max(16, budget-used-1)) + "\n"
+				lines = append(lines, line)
+			}
+			break
+		}
+		lines = append(lines, line)
+		used += size
+	}
+	if len(lines) == 0 {
+		if err := os.Remove(redPath); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		return nil
+	}
+	return writeFileAtomic(redPath, []byte(header+strings.Join(lines, "")), 0o600)
 }
 
 func summarizeCollapsedTopics(hidden []Card, maxTopics int) string {
@@ -2458,6 +2522,16 @@ func (v *Vault) ReadProjectIndexFast(project string) string {
 		return ""
 	}
 	return s
+}
+
+// ReadPersonalRedlinesFast reads the compact cross-project `personal/REDLINES.md` snapshot without locks.
+func (v *Vault) ReadPersonalRedlinesFast() string {
+	redPath := filepath.Join(v.projectBaseDir("personal"), "REDLINES.md")
+	b, err := os.ReadFile(redPath)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(b))
 }
 
 // ReadProjectIndex returns the compact `<500 token` L1 INDEX.md content for `project`

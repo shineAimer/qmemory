@@ -230,3 +230,42 @@ func TestClientTelemetry(t *testing.T) {
 		})
 	}
 }
+
+func TestBusinessHandshakeIncludesPersonalRedlinesWithoutDuplicatingInPersonal(t *testing.T) {
+	v, err := store.OpenVault(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+
+	now := time.Now().UTC()
+	if _, err := v.UpsertCard(store.Card{
+		ID: "RUL-CROSS-UI", Project: "personal", TopicKey: "ui/gates",
+		Type: store.TypeRule, Maturity: store.MaturityVerified, Tags: []string{"pinned"},
+		Title: "跨项目商用 UI 硬门禁", Conclusion: "统一共享组件并在真实浏览器验收",
+	}, false, now); err != nil {
+		t.Fatal(err)
+	}
+
+	// Brand-new business project with 0 local cards must still receive personal redlines on handshake.
+	biz := NewServer(v, "/workspace/fresh-app")
+	res, rpcErr := biz.dispatch("initialize", json.RawMessage(`{}`))
+	if rpcErr != nil {
+		t.Fatalf("initialize fresh-app: %+v", rpcErr)
+	}
+	instr, _ := res.(map[string]any)["instructions"].(string)
+	if !strings.Contains(instr, "跨项目通用红线") || !strings.Contains(instr, "[RUL-CROSS-UI]") {
+		t.Fatalf("expected personal cross-project redlines in fresh-app handshake:\n%s", instr)
+	}
+
+	// Personal scope already renders personal/INDEX.md, so it must not duplicate REDLINES.md.
+	pers := NewServer(v, "")
+	resP, rpcErr := pers.dispatch("initialize", json.RawMessage(`{}`))
+	if rpcErr != nil {
+		t.Fatalf("initialize personal: %+v", rpcErr)
+	}
+	instrP, _ := resP.(map[string]any)["instructions"].(string)
+	if strings.Contains(instrP, "## 跨项目通用红线（personal）") || !strings.Contains(instrP, "[RUL-CROSS-UI]") {
+		t.Fatalf("personal handshake should show INDEX.md without duplicating REDLINES.md:\n%s", instrP)
+	}
+}
