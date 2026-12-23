@@ -1,6 +1,7 @@
 package store
 
 import (
+	"database/sql"
 	"errors"
 	"fmt"
 	"os"
@@ -1002,5 +1003,127 @@ func TestDuplicateCardIDSyncStabilityAndUpsertAtomicity(t *testing.T) {
 	}
 	if status != string(StatusActive) || rel != "projects/archive/cards/"+filepath.Base(archProjCard.FilePath) {
 		t.Fatalf("project named archive misclassified: status=%q rel=%q", status, rel)
+	}
+}
+
+func TestSessionTurnCountMigratesLegacyLedger(t *testing.T) {
+	root := t.TempDir()
+	db, err := sql.Open("sqlite3", filepath.Join(root, "index.sqlite"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.Exec(`
+CREATE TABLE ingested_sessions (
+	session_key TEXT PRIMARY KEY, source TEXT NOT NULL, project TEXT NOT NULL,
+	file_path TEXT NOT NULL, content_hash TEXT NOT NULL,
+	cards_created INTEGER NOT NULL DEFAULT 0, processed_at TEXT NOT NULL
+);
+INSERT INTO ingested_sessions VALUES ('sample', 'test', 'demo', 'sample.json', 'original', 2, '2026-12-01T00:00:00Z');
+`)
+	closeErr := db.Close()
+	if err != nil || closeErr != nil {
+		t.Fatalf("create legacy ledger: %v, close: %v", err, closeErr)
+	}
+
+	v, err := OpenVault(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+	checkCount := func(key string, want int) {
+		t.Helper()
+		if got, err := v.LastSessionTurnCount(key); err != nil || got != want {
+			t.Fatalf("turn count for %q = %d, %v, want %d", key, got, err, want)
+		}
+	}
+	checkCount("missing", 0)
+	checkCount("sample", 0)
+	if ok, err := v.IsSessionIngested("sample", "original"); err != nil || !ok {
+		t.Fatalf("legacy entry missing: %v, %v", ok, err)
+	}
+	for _, turns := range []int{8, 12, 0, -1} {
+		if err := v.MarkSessionIngestedTurns("sample", "test", "demo", "sample.json", "updated", 1, turns); err != nil {
+			t.Fatal(err)
+		}
+		want := turns
+		if want <= 0 {
+			want = 12
+		}
+		checkCount("sample", want)
+	}
+	if err := v.MarkSessionIngested("sample", "test", "demo", "sample.json", "latest", 1); err != nil {
+		t.Fatal(err)
+	}
+	checkCount("sample", 12)
+	if err := v.MarkSessionIngestedTurns("new", "test", "demo", "new.json", "new", 1, 4); err != nil {
+		t.Fatal(err)
+	}
+	checkCount("new", 4)
+}
+
+func TestUpsertCardSuppressesUpdatesWithoutMaterialChanges(t *testing.T) {
+	tests := []struct {
+		name   string
+		change func(*Card)
+		action string
+	}{
+		{"empty update", func(c *Card) { c.Reason = "" }, "unchanged"},
+		{"normalized title", func(c *Card) { c.Title = "网关，转发端口配置。" }, "unchanged"},
+		{"similar conclusion", func(c *Card) { c.Conclusion += "即可" }, "unchanged"},
+		{"polarity flip prefix", func(c *Card) { c.Conclusion = "不" + c.Conclusion }, "refined"},
+		{"changed number", func(c *Card) { c.Conclusion = strings.Replace(c.Conclusion, "8080", "9090", 1) }, "refined"},
+		{"maturity upgrade", func(c *Card) { c.Maturity = MaturityConfirmed }, "refined"},
+		{"added exclusion", func(c *Card) { c.Excluded = "避免配置重复监听" }, "refined"},
+		{"added reason", func(c *Card) { c.Reason += "，减少重复配置" }, "refined"},
+		{"added notes", func(c *Card) { c.ExtraBody = "## 备注\n检查监听状态" }, "refined"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			v, err := OpenVault(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer v.Close()
+			now := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+			input := Card{
+				Project: "demo", TopicKey: "gateway", Type: TypeDecision, Maturity: MaturityDiscussed,
+				Title: "网关转发端口配置", Conclusion: "将本地网关转发端口配置为8080并重新加载服务确认监听正常",
+				Reason: "沿用默认端口",
+			}
+			original, err := v.UpsertCard(input, false, now)
+			if err != nil {
+				t.Fatal(err)
+			}
+			before, err := os.Stat(original.FilePath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tt.change(&input)
+			result, err := v.UpsertCard(input, false, now.Add(time.Hour))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if result.ID != original.ID || result.FilePath != original.FilePath || result.LastAction != tt.action {
+				t.Fatalf("unexpected update result: %+v", result)
+			}
+			var updatedAt string
+			if err := v.db.QueryRow(`SELECT updated_at FROM cards WHERE id = ?`, original.ID).Scan(&updatedAt); err != nil {
+				t.Fatal(err)
+			}
+			wantUpdated := now.Add(time.Hour).Format(time.RFC3339)
+			if tt.action == "unchanged" {
+				wantUpdated = original.UpdatedAt
+				after, err := os.Stat(result.FilePath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !after.ModTime().Equal(before.ModTime()) || result.Reason != original.Reason {
+					t.Fatal("unchanged update modified the original card")
+				}
+			}
+			if updatedAt != wantUpdated || result.UpdatedAt != wantUpdated {
+				t.Fatalf("SQLite updated_at = %q, result updated_at = %q, want %q", updatedAt, result.UpdatedAt, wantUpdated)
+			}
+		})
 	}
 }

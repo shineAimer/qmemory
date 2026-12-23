@@ -297,3 +297,48 @@ func TestClientForTranscriptPath(t *testing.T) {
 		}
 	}
 }
+
+func TestPrepareIncrementalSession(t *testing.T) {
+	base := &ingest.SessionRecord{
+		SessionID: "sess-inc",
+		Source:    "codex",
+		Turns: []ingest.Turn{
+			{UserText: "第一轮讨论架构选型，方案A或方案B", FinalAnswer: "建议方案B，兼顾隔离和性能。"},
+			{UserText: "第二轮已经落盘并验证通过", FinalAnswer: "全部单测已通过。"},
+			{UserText: "好的", FinalAnswer: "收到。"},
+		},
+	}
+
+	// 1. Trivial newly appended turn (index 2) skips with 0 LLM calls.
+	if delta, skip := PrepareIncrementalSession(base, 2); !skip || delta != nil {
+		t.Fatalf("expected trivial delta turn to skip, got skip=%v delta=%+v", skip, delta)
+	}
+
+	// 2. Short critical user corrections MUST NOT be skipped even when < 24 runes.
+	for _, shortMsg := range []string{"以后不要用正则硬抽", "端口改成9090", "连接池上限改5", "这个升级为已验证", "这里写错了", "用第二个"} {
+		corr := *base
+		corr.Turns = append(append([]ingest.Turn(nil), base.Turns[:2]...), ingest.Turn{
+			UserText: shortMsg, FinalAnswer: "记住了",
+		})
+		delta, skip := PrepareIncrementalSession(&corr, 2)
+		if skip || delta == nil || len(delta.Turns) != 2 || delta.Turns[1].UserText != shortMsg {
+			t.Fatalf("expected short correction %q delta with 1 context turn, got skip=%v delta=%+v", shortMsg, skip, delta)
+		}
+	}
+
+	// 3. Multi-turn substantial delta sends ONLY new turns (not already-ingested history).
+	multi := *base
+	multi.Turns = append(append([]ingest.Turn(nil), base.Turns[:2]...),
+		ingest.Turn{UserText: "排查支付超时根因并修复连接池泄露", FinalAnswer: "已修复连接池释放遗漏。"},
+		ingest.Turn{UserText: "补充并发回归测试验证", FinalAnswer: "并发竞态测试全部通过。"},
+	)
+	delta2, skip2 := PrepareIncrementalSession(&multi, 2)
+	if skip2 || delta2 == nil || len(delta2.Turns) != 2 || delta2.Turns[0].UserText != "排查支付超时根因并修复连接池泄露" {
+		t.Fatalf("expected only 2 new turns in delta, got skip=%v delta=%+v", skip2, delta2)
+	}
+
+	// 4. Watermark > len(Turns) (compacted transcript) safely falls back to full record.
+	if delta3, skip3 := PrepareIncrementalSession(base, 10); skip3 || delta3 == nil || len(delta3.Turns) != len(base.Turns) {
+		t.Fatalf("expected fallback to full record on truncated transcript, got skip=%v delta=%+v", skip3, delta3)
+	}
+}

@@ -284,7 +284,7 @@ func Run(ctx context.Context, vault *store.Vault, ext *extract.Extractor, opts O
 			logf("[warn] 提炼失败 %s (%s): %v", cand.sessionKey, cand.project, err)
 			continue
 		}
-		_ = vault.MarkSessionIngested(cand.sessionKey, cand.rec.Source, cand.project, cand.path, cand.contentHash, created)
+		_ = vault.MarkSessionIngestedTurns(cand.sessionKey, cand.rec.Source, cand.project, cand.path, cand.contentHash, created, len(cand.rec.Turns))
 		rep.ProcessedSessions++
 		rep.CardsSaved += created
 		rep.CardsSuperseded += superseded
@@ -307,7 +307,99 @@ type IngestStats struct {
 	Created       int
 	Refined       int
 	Superseded    int
+	Unchanged     int
 	QuotesDropped int
+}
+
+// PrepareIncrementalSession slices only newly appended turns past lastTurnCount
+// so long multi-turn threads do not re-distill already processed history.
+// It returns skip=true when the new delta contains no durable decision/fix signal.
+func PrepareIncrementalSession(rec *ingest.SessionRecord, lastTurnCount int) (*ingest.SessionRecord, bool) {
+	if rec == nil || len(rec.Turns) == 0 {
+		return nil, true
+	}
+	if lastTurnCount <= 0 || lastTurnCount > len(rec.Turns) {
+		return rec, extract.ShouldPreSkip(rec)
+	}
+	startIdx := lastTurnCount
+	if startIdx == len(rec.Turns) {
+		// Same turn count with changed digest means the final turn was updated in place.
+		startIdx = len(rec.Turns) - 1
+	}
+	newTurns := rec.Turns[startIdx:]
+	if shouldSkipDeltaTurns(newTurns) {
+		return nil, true
+	}
+
+	delta := *rec
+	if len(newTurns) == 1 && len([]rune(strings.TrimSpace(newTurns[0].UserText))) < 40 && startIdx > 0 {
+		// Preserve 1 immediately preceding turn so brief confirmations (e.g. "按方案二改")
+		// keep their referent without re-sending the entire historical tail.
+		delta.Turns = append([]ingest.Turn(nil), rec.Turns[startIdx-1:startIdx+1]...)
+	} else {
+		delta.Turns = append([]ingest.Turn(nil), newTurns...)
+	}
+	return &delta, false
+}
+
+var deltaSignalKeywords = []string{
+	"决定", "拍板", "规则", "规范", "红线", "禁止", "不要", "不能", "别用", "不得",
+	"改", "错", "升", "降", "删", "换", "用", "按", "记", "验证", "确认", "同意",
+	"停", "关", "开", "只", "仅", "不", "别", "否",
+	"必须", "根因", "修复", "方案", "以后", "默认", "优先", "推翻",
+	"覆盖", "替代", "坑", "报错", "失败", "超时", "权限", "隔离", "锁定", "脱敏",
+	"error", "fail", "bug", "fix", "rule", "never", "must", "instead", "avoid",
+	"no", "not", "use", "change", "drop", "stop", "keep", "enable", "disable", "verify", "confirm",
+}
+
+func hasDeltaNumeral(s string) bool {
+	for _, r := range s {
+		if r >= '0' && r <= '9' {
+			return true
+		}
+		switch r {
+		case '零', '〇', '一', '二', '两', '三', '四', '五', '六', '七', '八', '九', '十', '百', '千', '万', '亿':
+			return true
+		}
+	}
+	return false
+}
+
+func shouldSkipDeltaTurns(turns []ingest.Turn) bool {
+	if len(turns) == 0 {
+		return true
+	}
+	totalRunes := 0
+	hasFiles := false
+	var combined strings.Builder
+	for _, t := range turns {
+		u := strings.TrimSpace(t.UserText)
+		a := strings.TrimSpace(t.FinalAnswer)
+		totalRunes += len([]rune(u)) + len([]rune(a))
+		if len(t.TouchedFiles) > 0 {
+			hasFiles = true
+		}
+		combined.WriteString(strings.ToLower(u))
+		combined.WriteByte(' ')
+		combined.WriteString(strings.ToLower(a))
+		combined.WriteByte(' ')
+	}
+	if totalRunes == 0 {
+		return true
+	}
+	if hasFiles {
+		return false
+	}
+	text := combined.String()
+	if hasDeltaNumeral(text) {
+		return false
+	}
+	for _, kw := range deltaSignalKeywords {
+		if strings.Contains(text, kw) {
+			return false
+		}
+	}
+	return totalRunes < 24
 }
 
 // IngestSingleSession runs 4-question distillation on one parsed SessionRecord and writes resulting Markdown cards.
@@ -393,6 +485,8 @@ func IngestSingleSessionAt(ctx context.Context, vault *store.Vault, ext *extract
 			stats.Refined++
 		case "superseded":
 			stats.Superseded++
+		case "unchanged":
+			stats.Unchanged++
 		default:
 			stats.Created++
 		}

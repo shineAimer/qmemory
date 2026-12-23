@@ -699,9 +699,25 @@ func runHook(ctx context.Context, args []string) (isWorker bool, err error) {
 		return *workerFlag, nil
 	}
 
+	lastTurns, _ := vault.LastSessionTurnCount(sKey)
+	deltaRec, skipDelta := backfill.PrepareIncrementalSession(rec, lastTurns)
+	if skipDelta {
+		if markErr := vault.MarkSessionIngestedTurns(sKey, rec.Source, proj, tPath, digest, 0, len(rec.Turns)); markErr == nil {
+			_ = vault.ClearFailedHook(sKey)
+		}
+		_ = telemetry.Append(vault.Root(), telemetry.Event{
+			Kind:       "hook",
+			Client:     clientLabel,
+			Project:    proj,
+			SessionKey: sKey,
+			Action:     "skipped",
+		})
+		return *workerFlag, nil
+	}
+
 	llmStart := time.Now()
 	ext := extract.NewExtractor(extract.ConfigFromEnv())
-	st, err := backfill.IngestSingleSessionAt(ctx, vault, ext, proj, tPath, rec, llmStart.UTC())
+	st, err := backfill.IngestSingleSessionAt(ctx, vault, ext, proj, tPath, deltaRec, llmStart.UTC())
 	durMS := time.Since(llmStart).Milliseconds()
 	if err != nil {
 		_ = vault.RecordFailedHook(store.FailedHook{
@@ -728,7 +744,7 @@ func runHook(ctx context.Context, args []string) (isWorker bool, err error) {
 	if totalMut > 0 {
 		action = "saved"
 	}
-	markErr := vault.MarkSessionIngested(sKey, rec.Source, proj, tPath, digest, totalMut)
+	markErr := vault.MarkSessionIngestedTurns(sKey, rec.Source, proj, tPath, digest, totalMut, len(rec.Turns))
 	if markErr == nil {
 		_ = vault.ClearFailedHook(sKey)
 	} else {
@@ -740,7 +756,7 @@ func runHook(ctx context.Context, args []string) (isWorker bool, err error) {
 			LastError:      "mark ingested: " + markErr.Error(),
 		})
 	}
-	appendHookLog(vault.Root(), fmt.Sprintf("hook_ok session=%s project=%s created=%d refined=%d superseded=%d dropped=%d", sKey, proj, st.Created, st.Refined, st.Superseded, st.QuotesDropped))
+	appendHookLog(vault.Root(), fmt.Sprintf("hook_ok session=%s project=%s created=%d refined=%d superseded=%d unchanged=%d dropped=%d", sKey, proj, st.Created, st.Refined, st.Superseded, st.Unchanged, st.QuotesDropped))
 	_ = telemetry.Append(vault.Root(), telemetry.Event{
 		Kind:          "hook",
 		Client:        clientLabel,
@@ -957,9 +973,26 @@ func runScanTo(ctx context.Context, args []string, out io.Writer) error {
 			rep.SkippedAlready++
 			continue
 		}
+		lastTurns, _ := vault.LastSessionTurnCount(c.sKey)
+		deltaRec, skipDelta := backfill.PrepareIncrementalSession(c.rec, lastTurns)
+		if skipDelta {
+			if markErr := vault.MarkSessionIngestedTurns(c.sKey, c.rec.Source, c.proj, c.path, c.digest, 0, len(c.rec.Turns)); markErr == nil {
+				_ = vault.ClearFailedHook(c.sKey)
+			}
+			unlock()
+			_ = telemetry.Append(vault.Root(), telemetry.Event{
+				Kind:       "hook",
+				Client:     c.client,
+				Project:    c.proj,
+				SessionKey: c.sKey,
+				Action:     "skipped",
+			})
+			rep.SkippedEmpty++
+			continue
+		}
 
 		llmStart := time.Now()
-		st, ingestErr := backfill.IngestSingleSessionAt(ctx, vault, ext, c.proj, c.path, c.rec, llmStart.UTC())
+		st, ingestErr := backfill.IngestSingleSessionAt(ctx, vault, ext, c.proj, c.path, deltaRec, llmStart.UTC())
 		durMS := time.Since(llmStart).Milliseconds()
 		if ingestErr != nil {
 			unlock()
@@ -985,7 +1018,7 @@ func runScanTo(ctx context.Context, args []string, out io.Writer) error {
 		}
 
 		totalMut := st.Created + st.Refined + st.Superseded
-		if markErr := vault.MarkSessionIngested(c.sKey, c.rec.Source, c.proj, c.path, c.digest, totalMut); markErr != nil {
+		if markErr := vault.MarkSessionIngestedTurns(c.sKey, c.rec.Source, c.proj, c.path, c.digest, totalMut, len(c.rec.Turns)); markErr != nil {
 			unlock()
 			_ = vault.RecordFailedHook(store.FailedHook{
 				SessionKey:     c.sKey,
@@ -1155,8 +1188,21 @@ func runRetryTo(ctx context.Context, args []string, out io.Writer) error {
 		}
 
 		clientLabel := backfill.ClientForTranscriptPath(rec.Source, tPath)
+		lastTurns, _ := vault.LastSessionTurnCount(sKey)
+		deltaRec, skipDelta := backfill.PrepareIncrementalSession(rec, lastTurns)
+		if skipDelta {
+			if markErr := vault.MarkSessionIngestedTurns(sKey, rec.Source, proj, tPath, digest, 0, len(rec.Turns)); markErr == nil {
+				_ = vault.ClearFailedHook(item.SessionKey)
+				if sKey != item.SessionKey {
+					_ = vault.ClearFailedHook(sKey)
+				}
+			}
+			unlock()
+			rep.AlreadyIngested++
+			continue
+		}
 		llmStart := time.Now()
-		st, ingestErr := backfill.IngestSingleSessionAt(ctx, vault, ext, proj, tPath, rec, llmStart.UTC())
+		st, ingestErr := backfill.IngestSingleSessionAt(ctx, vault, ext, proj, tPath, deltaRec, llmStart.UTC())
 		durMS := time.Since(llmStart).Milliseconds()
 		if ingestErr != nil {
 			unlock()
@@ -1182,7 +1228,7 @@ func runRetryTo(ctx context.Context, args []string, out io.Writer) error {
 		}
 
 		totalMut := st.Created + st.Refined + st.Superseded
-		if markErr := vault.MarkSessionIngested(sKey, rec.Source, proj, tPath, digest, totalMut); markErr != nil {
+		if markErr := vault.MarkSessionIngestedTurns(sKey, rec.Source, proj, tPath, digest, totalMut, len(rec.Turns)); markErr != nil {
 			unlock()
 			_ = vault.RecordFailedHook(store.FailedHook{
 				SessionKey:     item.SessionKey,

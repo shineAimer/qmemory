@@ -11,6 +11,8 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -238,6 +240,7 @@ CREATE TABLE IF NOT EXISTS ingested_sessions (
 	file_path TEXT NOT NULL,
 	content_hash TEXT NOT NULL,
 	cards_created INTEGER NOT NULL DEFAULT 0,
+	last_turn_count INTEGER NOT NULL DEFAULT 0,
 	processed_at TEXT NOT NULL
 );
 
@@ -253,6 +256,10 @@ CREATE TABLE IF NOT EXISTS failed_hooks (
 `
 	if _, err := v.db.Exec(schema); err != nil {
 		return fmt.Errorf("init sqlite schema (ensure built with -tags sqlite_fts5): %w", err)
+	}
+	if _, err := v.db.Exec(`ALTER TABLE ingested_sessions ADD COLUMN last_turn_count INTEGER NOT NULL DEFAULT 0`); err != nil &&
+		!strings.Contains(err.Error(), "duplicate column name: last_turn_count") {
+		return fmt.Errorf("migrate ingested_sessions: %w", err)
 	}
 	current, err := tokenizerCurrent(v.db)
 	if err != nil {
@@ -1227,6 +1234,33 @@ func nearDuplicateTitleScore(normA, normB string) float64 {
 	return (jaccard + lcs) / 2
 }
 
+// Keep numeric boundaries and polarity/negation tokens before stripping punctuation.
+var cardNumberPattern = regexp.MustCompile(`[+−-]?\p{Nd}+(?:[.,]\p{Nd}+)*|[零〇一二两三四五六七八九十百千万亿]+`)
+var cardPolarityPattern = regexp.MustCompile(`(?i)[不没无非禁别勿未否]|\b(?:not|no|never|cannot|can't|don't|doesn't|didn't|won't|disable|disabled|without|forbid|forbidden|prohibit|prohibited)\b`)
+
+func sameCardText(incoming, existing string, allowSimilar bool) bool {
+	if !slices.Equal(cardNumberPattern.FindAllString(incoming, -1), cardNumberPattern.FindAllString(existing, -1)) {
+		return false
+	}
+	if !slices.Equal(cardPolarityPattern.FindAllString(strings.ToLower(incoming), -1), cardPolarityPattern.FindAllString(strings.ToLower(existing), -1)) {
+		return false
+	}
+	a, b := normalizeTitleForMatch(incoming), normalizeTitleForMatch(existing)
+	if a == b {
+		return true
+	}
+	if !allowSimilar {
+		return false
+	}
+	lenA, lenB := utf8.RuneCountInString(a), utf8.RuneCountInString(b)
+	return (max(lenA, lenB)-min(lenA, lenB))*100 <= max(lenA, lenB)*15 &&
+		nearDuplicateTitleScore(a, b) >= 0.88
+}
+
+func hasNewCardDetail(incoming, existing string) bool {
+	return strings.TrimSpace(incoming) != "" && !sameCardText(incoming, existing, false)
+}
+
 // UpsertCard prefers an explicit active supersede target in the same project.
 // Otherwise it matches an active card by project and topic key, then by
 // exact or near-duplicate normalized title with the same type. It refines a
@@ -1268,7 +1302,7 @@ func (v *Vault) UpsertCard(in Card, supersede bool, now time.Time) (*Card, error
 	// Reconcile the target project's DB index BEFORE mutating any Markdown files on disk
 	// so manual edits are reflected in matching/dedup and pre-existing ID conflicts fail
 	// cleanly without leaving orphan files or prematurely archived cards.
-	preChanged, preTouched, _, err := v.syncDBNoFlock(false, in.Project)
+	preChanged, preTouched, preRebuild, err := v.syncDBNoFlock(false, in.Project)
 	if err != nil {
 		return nil, err
 	}
@@ -1332,6 +1366,18 @@ func (v *Vault) UpsertCard(in Card, supersede bool, now time.Time) (*Card, error
 		oldRaw, readErr := os.ReadFile(oldAbs)
 		if readErr == nil {
 			oldCard := ParseCardMarkdown(string(oldRaw), existID, in.Project)
+			if oldCard.Type == in.Type && maturityRank(in.Maturity) <= maturityRank(oldCard.Maturity) &&
+				sameCardText(in.Title, oldCard.Title, true) && sameCardText(in.Conclusion, oldCard.Conclusion, true) &&
+				!hasNewCardDetail(in.Reason, oldCard.Reason) && !hasNewCardDetail(in.Excluded, oldCard.Excluded) &&
+				(strings.TrimSpace(in.ExtraBody) == "" || strings.TrimSpace(in.ExtraBody) == oldCard.ExtraBody) {
+				flushedPreIndex = true
+				if err := v.writeTouchedIndexesLocked(preTouched, preRebuild); err != nil {
+					return nil, err
+				}
+				oldCard.FilePath = oldAbs
+				oldCard.LastAction = "unchanged"
+				return oldCard, nil
+			}
 			in.ID = oldCard.ID
 			if oldCard.ValidFrom != "" {
 				in.ValidFrom = oldCard.ValidFrom
@@ -2051,8 +2097,25 @@ func (v *Vault) IsSessionIngested(sessionKey, contentHash string) (bool, error) 
 	return oldHash == contentHash, nil
 }
 
+// LastSessionTurnCount returns the stored turn count, or zero for an unknown session.
+func (v *Vault) LastSessionTurnCount(sessionKey string) (int, error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	var count int
+	err := v.db.QueryRow(`SELECT last_turn_count FROM ingested_sessions WHERE session_key = ?`, sessionKey).Scan(&count)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	return count, err
+}
+
 // MarkSessionIngested records a processed session in the idempotent backfill ledger.
 func (v *Vault) MarkSessionIngested(sessionKey, source, project, filePath, contentHash string, cardsCreated int) error {
+	return v.MarkSessionIngestedTurns(sessionKey, source, project, filePath, contentHash, cardsCreated, 0)
+}
+
+// MarkSessionIngestedTurns records a processed session and its turn count.
+func (v *Vault) MarkSessionIngestedTurns(sessionKey, source, project, filePath, contentHash string, cardsCreated, lastTurnCount int) error {
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	if err := v.lockProcess(); err != nil {
@@ -2060,13 +2123,14 @@ func (v *Vault) MarkSessionIngested(sessionKey, source, project, filePath, conte
 	}
 	defer v.unlockProcess()
 	_, err := v.db.Exec(`
-INSERT INTO ingested_sessions (session_key, source, project, file_path, content_hash, cards_created, processed_at)
-VALUES (?, ?, ?, ?, ?, ?, ?)
+INSERT INTO ingested_sessions (session_key, source, project, file_path, content_hash, cards_created, last_turn_count, processed_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(session_key) DO UPDATE SET
 	content_hash = excluded.content_hash,
 	cards_created = cards_created + excluded.cards_created,
+	last_turn_count = CASE WHEN excluded.last_turn_count > 0 THEN excluded.last_turn_count ELSE last_turn_count END,
 	processed_at = excluded.processed_at`,
-		sessionKey, source, SanitizeProjectSlug(project), filePath, contentHash, cardsCreated, time.Now().UTC().Format(time.RFC3339))
+		sessionKey, source, SanitizeProjectSlug(project), filePath, contentHash, cardsCreated, lastTurnCount, time.Now().UTC().Format(time.RFC3339))
 	return err
 }
 

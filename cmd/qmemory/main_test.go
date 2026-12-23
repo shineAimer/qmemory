@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -731,5 +732,87 @@ func TestRunRecallCLIAndHookMode(t *testing.T) {
 	}
 	if !strings.Contains(repBuf.String(), "[主动任务召回") || !strings.Contains(repBuf.String(), "触发：2 次 | 命中：1 次") {
 		t.Fatalf("expected recall metrics in report:\n%s", repBuf.String())
+	}
+}
+
+func TestRunHookIncrementalWatermarkSkipsTrivialAndExtractsOnlyDelta(t *testing.T) {
+	base := t.TempDir()
+	vaultDir := filepath.Join(base, "vault")
+	transcriptPath := filepath.Join(base, "rollout-long.jsonl")
+
+	writeLines := func(lines []string) {
+		t.Helper()
+		if err := os.WriteFile(transcriptPath, []byte(strings.Join(lines, "\n")), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	turn1 := []string{
+		`{"type":"session_meta","payload":{"id":"sess-inc-e2e","cwd":"/home/demo/projects/acme-app","timestamp":"2026-12-23T08:00:00Z","source":"vscode"}}`,
+		`{"type":"event_msg","payload":{"type":"user_message","message":"第一轮唯一标记ALPHA_OLD_TURN：缓存必须按租户隔离键前缀"}}`,
+		`{"type":"event_msg","payload":{"type":"agent_message","message":"已确认第一轮租户隔离键前缀规范。"}}`,
+	}
+	writeLines(turn1)
+
+	var bodies []string
+	var mu sync.Mutex
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		bodies = append(bodies, string(raw))
+		callIdx := len(bodies)
+		mu.Unlock()
+		var text string
+		if callIdx == 1 {
+			text = `{"action":"save","brief":"租户隔离缓存键","items":[{"mode":"create","scope":"project","type":"rule","maturity":"confirmed","topic_key":"cache/tenant-prefix","title":"缓存键必须带租户前缀","conclusion":"缓存必须按租户隔离键前缀","quote":"缓存必须按租户隔离键前缀"}]}`
+		} else {
+			text = `{"action":"save","brief":"批处理限流规范","items":[{"mode":"create","scope":"project","type":"rule","maturity":"verified","topic_key":"worker/rate-limit","title":"批处理任务必须启用令牌桶限流","conclusion":"新轮次决定批处理任务必须启用令牌桶限流","quote":"批处理任务必须启用令牌桶限流"}]}`
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"content": []map[string]string{{"type": "text", "text": text}}})
+	}))
+	defer srv.Close()
+
+	t.Setenv("QMEMORY_LLM_PROTOCOL", "anthropic")
+	t.Setenv("QMEMORY_LLM_BASE_URL", srv.URL)
+	t.Setenv("QMEMORY_LLM_API_KEY", "test")
+	t.Setenv("QMEMORY_LLM_MODEL", "deepseek/deepseek-flash")
+
+	hookArgs := []string{"--worker", "--debounce", "0s", "--vault", vaultDir, "--file", transcriptPath}
+
+	// 1. Initial turn distills normally (1 LLM call).
+	if _, err := runHook(context.Background(), hookArgs); err != nil {
+		t.Fatalf("hook 1: %v", err)
+	}
+	if len(bodies) != 1 {
+		t.Fatalf("expected 1 LLM call after turn 1, got %d", len(bodies))
+	}
+
+	// 2. Append trivial confirmation turn: must advance watermark with 0 LLM calls.
+	turn2 := append(append([]string(nil), turn1...),
+		`{"type":"event_msg","payload":{"type":"user_message","message":"好的"}}`,
+		`{"type":"event_msg","payload":{"type":"agent_message","message":"收到。"}}`,
+	)
+	writeLines(turn2)
+	if _, err := runHook(context.Background(), hookArgs); err != nil {
+		t.Fatalf("hook 2: %v", err)
+	}
+	if len(bodies) != 1 {
+		t.Fatalf("expected 0 extra LLM calls on trivial turn 2, got total %d", len(bodies))
+	}
+
+	// 3. Append substantial new turn (>=40 rune user text): must send ONLY new delta, NOT ALPHA_OLD_TURN!
+	turn3 := append(append([]string(nil), turn2...),
+		`{"type":"event_msg","payload":{"type":"user_message","message":"第四轮新需求BETA_NEW_TURN：经过压测确认，所有后台批处理任务必须启用令牌桶限流，避免打满数据库连接池，请按此规范落实。"}}`,
+		`{"type":"event_msg","payload":{"type":"agent_message","message":"已按要求为批处理任务接入令牌桶限流并通过压测验证。"}}`,
+	)
+	writeLines(turn3)
+	if _, err := runHook(context.Background(), hookArgs); err != nil {
+		t.Fatalf("hook 3: %v", err)
+	}
+	if len(bodies) != 2 {
+		t.Fatalf("expected 2nd LLM call on substantial new turn, got %d", len(bodies))
+	}
+	if strings.Contains(bodies[1], "ALPHA_OLD_TURN") || !strings.Contains(bodies[1], "BETA_NEW_TURN") {
+		t.Fatalf("expected incremental delta prompt without old turn 1, got body:\n%s", bodies[1])
 	}
 }
