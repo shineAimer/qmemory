@@ -1483,7 +1483,16 @@ func (v *Vault) writeProjectIndexLocked(project string) error {
 	name, _ := ingest.Redact(project)
 	header := fmt.Sprintf("# %s 知识索引 (自动维护，调用 memory_read 查看完整依据)\n\n", truncateRunes(name, 255))
 
-	// Preserve the existing newest-first order within each section.
+	sort.Slice(cards, func(i, j int) bool {
+		a, b := cards[i], cards[j]
+		if maturityRank(a.Maturity) != maturityRank(b.Maturity) {
+			return maturityRank(a.Maturity) > maturityRank(b.Maturity)
+		}
+		if a.UpdatedAt != b.UpdatedAt {
+			return a.UpdatedAt > b.UpdatedAt
+		}
+		return a.ID < b.ID
+	})
 	var redlines, others []Card
 	for _, c := range cards {
 		if (c.Type == TypeCorrection || c.Type == TypeRule) && len(redlines) < 6 {

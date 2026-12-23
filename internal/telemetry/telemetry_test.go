@@ -193,3 +193,17 @@ func TestSummarizeByClient(t *testing.T) {
 		t.Errorf("unexpected client summary %+v", got.ByClient)
 	}
 }
+
+func TestSummarizeRecallStats(t *testing.T) {
+	got := Summarize([]Event{
+		{Kind: "recall", Client: "codex-wsl", Project: "app", Hits: 2, Hit: true, IndexBytes: 320, DurationMS: 4},
+		{Kind: "recall", Client: "codex-wsl", Project: "app", Hits: 0, Hit: false, DurationMS: 2},
+	}, 7)
+	if got.Recall.Prompts != 2 || got.Recall.Hits != 1 || got.Recall.HitRate != 0.5 ||
+		got.Recall.InjectedBytes != 320 || got.Recall.AvgMS != 3 {
+		t.Fatalf("unexpected recall summary: %+v", got.Recall)
+	}
+	if got.ByClient["codex-wsl"].Recall.Hits != 1 || got.ByProject["app"].Recall.Prompts != 2 {
+		t.Fatalf("unexpected scoped recall summary: client=%+v project=%+v", got.ByClient["codex-wsl"].Recall, got.ByProject["app"].Recall)
+	}
+}

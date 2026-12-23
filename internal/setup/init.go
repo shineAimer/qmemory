@@ -151,37 +151,29 @@ func configureClaude(home, bin string, apply bool) ClientResult {
 		return r
 	}
 	hookCmd := shellQuoteIfNeeded(bin) + " hook --async"
-	if !hasClaudeStopHook(hooksMap, bin) {
-		var stopList []any
-		if rawStop, exists := hooksMap["Stop"]; exists && rawStop != nil {
-			existing, ok := rawStop.([]any)
-			if !ok {
-				r.Status = "error"
-				r.Detail = "unexpected non-array hooks.Stop in " + cfgPath + "; refusing to overwrite"
-				return r
-			}
-			stopList = existing
-		}
-		stopList = append(stopList, map[string]any{
-			"hooks": []any{
-				map[string]any{
-					"type":    "command",
-					"command": hookCmd,
-				},
-			},
-		})
-		hooksMap["Stop"] = stopList
-		changed = true
+	recallCmd := shellQuoteIfNeeded(bin) + " recall --hook --client claude"
+	stopChanged, err := ensureCommandHook(hooksMap, "Stop", "qmemory hook", bin+" hook", hookCmd, 0, cfgPath)
+	if err != nil {
+		r.Status = "error"
+		r.Detail = err.Error()
+		return r
 	}
+	recallChanged, err := ensureCommandHook(hooksMap, "UserPromptSubmit", "qmemory recall", bin+" recall", recallCmd, 3, cfgPath)
+	if err != nil {
+		r.Status = "error"
+		r.Detail = err.Error()
+		return r
+	}
+	changed = changed || stopChanged || recallChanged
 
 	if !changed {
 		r.Status = "already_configured"
-		r.Detail = "mcpServers.qmemory and Stop hook already present"
+		r.Detail = "mcpServers.qmemory, Stop hook, and UserPromptSubmit recall hook already present"
 		return r
 	}
 	if !apply {
 		r.Status = "would_configure"
-		r.Detail = "will add mcpServers.qmemory and Stop hook (" + hookCmd + ")"
+		r.Detail = "will add mcpServers.qmemory, Stop hook (" + hookCmd + "), and UserPromptSubmit recall hook (" + recallCmd + ")"
 		return r
 	}
 
@@ -193,21 +185,47 @@ func configureClaude(home, bin string, apply bool) ClientResult {
 	}
 	r.Status = "configured"
 	r.BackupPath = backup
-	r.Detail = "added mcpServers.qmemory and Stop hook"
+	r.Detail = "added mcpServers.qmemory, Stop hook, and UserPromptSubmit recall hook"
 	return r
 }
 
-func hasClaudeStopHook(hooksMap map[string]any, bin string) bool {
-	stopRaw, ok := hooksMap["Stop"]
+func hasCommandHook(hooksMap map[string]any, eventName, needle, altNeedle string) bool {
+	raw, ok := hooksMap[eventName]
 	if !ok {
 		return false
 	}
-	b, err := json.Marshal(stopRaw)
+	b, err := json.Marshal(raw)
 	if err != nil {
 		return false
 	}
 	s := string(b)
-	return strings.Contains(s, "qmemory hook") || (bin != "" && strings.Contains(s, bin+" hook"))
+	return strings.Contains(s, needle) || (altNeedle != "" && strings.Contains(s, altNeedle))
+}
+
+func ensureCommandHook(hooksMap map[string]any, eventName, needle, altNeedle, cmd string, timeoutSec int, cfgPath string) (bool, error) {
+	if hasCommandHook(hooksMap, eventName, needle, altNeedle) {
+		return false, nil
+	}
+	var list []any
+	if raw, exists := hooksMap[eventName]; exists && raw != nil {
+		existing, ok := raw.([]any)
+		if !ok {
+			return false, fmt.Errorf("unexpected non-array hooks.%s in %s; refusing to overwrite", eventName, cfgPath)
+		}
+		list = existing
+	}
+	entry := map[string]any{
+		"type":    "command",
+		"command": cmd,
+	}
+	if timeoutSec > 0 {
+		entry["timeout"] = timeoutSec
+	}
+	list = append(list, map[string]any{
+		"hooks": []any{entry},
+	})
+	hooksMap[eventName] = list
+	return true, nil
 }
 
 func configureCursor(home, bin string, apply bool) ClientResult {
@@ -295,41 +313,35 @@ func configureCodex(home, bin string, apply bool) ClientResult {
 		return r
 	}
 	hookCmd := shellQuoteIfNeeded(bin) + " hook --async"
-	needHook := !hasClaudeStopHook(hooksMap, bin)
-	if needHook {
-		var stopList []any
-		if rawStop, exists := hooksMap["Stop"]; exists && rawStop != nil {
-			existing, ok := rawStop.([]any)
-			if !ok {
-				r.Status = "error"
-				r.Detail = "unexpected non-array hooks.Stop in " + hooksPath + "; refusing to overwrite"
-				return r
-			}
-			stopList = existing
-		}
-		stopList = append(stopList, map[string]any{
-			"hooks": []any{
-				map[string]any{
-					"type":    "command",
-					"command": hookCmd,
-					"timeout": 5,
-				},
-			},
-		})
-		hooksMap["Stop"] = stopList
+	recallCmd := shellQuoteIfNeeded(bin) + " recall --hook --client codex"
+	needStop, err := ensureCommandHook(hooksMap, "Stop", "qmemory hook", bin+" hook", hookCmd, 5, hooksPath)
+	if err != nil {
+		r.Status = "error"
+		r.Detail = err.Error()
+		return r
 	}
+	needRecall, err := ensureCommandHook(hooksMap, "UserPromptSubmit", "qmemory recall", bin+" recall", recallCmd, 3, hooksPath)
+	if err != nil {
+		r.Status = "error"
+		r.Detail = err.Error()
+		return r
+	}
+	needHook := needStop || needRecall
 
 	if !needMCP && !needHook {
 		r.Status = "already_configured"
-		r.Detail = "[mcp_servers.qmemory] and hooks.json Stop hook already present"
+		r.Detail = "[mcp_servers.qmemory], Stop hook, and UserPromptSubmit recall hook already present"
 		return r
 	}
 	var actions []string
 	if needMCP {
 		actions = append(actions, "[mcp_servers.qmemory] in config.toml")
 	}
-	if needHook {
+	if needStop {
 		actions = append(actions, "Stop hook in hooks.json ("+hookCmd+")")
+	}
+	if needRecall {
+		actions = append(actions, "UserPromptSubmit recall hook in hooks.json ("+recallCmd+")")
 	}
 	if !apply {
 		r.Status = "would_configure"

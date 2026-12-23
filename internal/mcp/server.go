@@ -131,7 +131,7 @@ func (s *Server) AllowedScope() []string { return append([]string(nil), s.allowe
 func (s *Server) buildInitializeInstructions() (string, int) {
 	var b strings.Builder
 	b.WriteString(fmt.Sprintf(
-		"QMemory 本地知识库（当前硬锁定范围：%s）。涉及历史业务规则、架构决定、跨模型交接或曾踩坑模块时，先对照下方路标，按 ID 调 memory_read 读 Markdown 原件，或用 memory_search 检索关键词；用户明确拍板新决定/纠正时调 memory_record。优先级铁律：用户当前最新指令、仓库现行 AGENTS.md 与最新源码实现高于历史知识卡；若旧知识卡与现行规范或最新代码冲突，以现行规范为准，并可用 memory_record(supersede=true) 归档过期旧卡。",
+		"QMemory 本地知识库（当前硬锁定范围：%s）。动手修改权限/计费/发版/硬件/跨端逻辑或排查已知模块故障前，先对照下方路标按 ID 调 memory_read 读原件，或用简短模块关键词调 memory_search 检索历史经验；用户明确拍板新决定/纠正时调 memory_record。优先级铁律：用户当前最新指令、仓库现行 AGENTS.md 与最新源码高于历史知识卡；若旧卡已过期，以现行规范为准并可用 memory_record(supersede=true) 归档旧卡。",
 		strings.Join(s.allowedScope, " + "),
 	))
 	idx := s.vault.ReadProjectIndexFast(s.lockedProject)

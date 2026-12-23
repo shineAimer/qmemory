@@ -3,6 +3,7 @@ package store
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -148,5 +149,110 @@ func TestTokenizerMigrationRollsBackAndRefreshesEmptyProject(t *testing.T) {
 	}
 	if idx := v.ReadProjectIndexFast("demo"); idx != "" {
 		t.Fatalf("obsolete project snapshot: %s", idx)
+	}
+}
+
+func writeRecallFixture(t *testing.T, v *Vault, card Card, now time.Time) {
+	t.Helper()
+	card.UpdatedAt = now.UTC().Format(time.RFC3339)
+	dir := filepath.Join(v.projectBaseDir(card.Project), "cards")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, SafeFilename(card.ID, card.TopicKey)), []byte(FormatCardMarkdown(&card)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRecommendForPrompt(t *testing.T) {
+	v := testVaultAt(t, t.TempDir())
+	now := time.Now()
+	for _, card := range []Card{
+		{ID: "verified", Project: "demo", TopicKey: "verified", Title: "寄取抓拍冲突", Conclusion: "上传失败时检查抓拍冲突", Maturity: MaturityVerified},
+		{ID: "draft", Project: "demo", TopicKey: "draft", Title: "寄取抓拍冲突", Conclusion: "上传失败时检查抓拍冲突", Maturity: MaturityDiscussed},
+		{ID: "outside", Project: "other", TopicKey: "outside", Title: "寄取抓拍冲突", Conclusion: "上传失败时检查抓拍冲突", Maturity: MaturityVerified},
+		{ID: "loose", Project: "demo", TopicKey: "loose", Title: "抓拍", Conclusion: "独立记录"},
+		{ID: "code", Project: "demo", TopicKey: "code", Title: "captureFrame", Conclusion: "返回 409"},
+	} {
+		writeRecallFixture(t, v, card, now)
+	}
+	if _, err := v.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	got, err := v.RecommendForPrompt([]string{"demo"}, "你好，帮我看一下寄取抓拍冲突怎么排查？", 0)
+	if err != nil || len(got.Hits) != 2 || got.Hits[0].ID != "verified" || got.Hits[1].ID != "draft" {
+		t.Fatalf("natural language recall: %+v, err=%v", got, err)
+	}
+	for _, prompt := range []string{"你好，谢谢！", "Hey, how are you doing today?", "抓拍", "继续推进呗"} {
+		got, err := v.RecommendForPrompt([]string{"demo"}, prompt, 0)
+		if err != nil || len(got.Hits) != 0 {
+			t.Errorf("%q: %+v, err=%v", prompt, got, err)
+		}
+	}
+	for _, prompt := range []string{"captureFrame", "409"} {
+		got, err := v.RecommendForPrompt([]string{"demo"}, prompt, 0)
+		if err != nil || len(got.Hits) != 1 || got.Hits[0].ID != "code" {
+			t.Errorf("%q: %+v, err=%v", prompt, got, err)
+		}
+	}
+}
+
+func TestFormatRecallContextBudget(t *testing.T) {
+	resp := &RecallResponse{Hits: []RecallHit{{
+		ID: "rule", Project: "demo", Maturity: MaturityVerified,
+		Title:      "抓拍校验 <private>测试占位</private>",
+		Conclusion: strings.Repeat("校验", 300),
+	}}}
+	for _, budget := range []int{1, 36, 0} {
+		want := budget
+		if want == 0 {
+			want = 520
+		}
+		got := FormatRecallContext(resp, budget)
+		if len([]rune(got)) != want || !strings.HasSuffix(got, "…") ||
+			strings.Contains(got, "测试占位") || strings.Contains(got, "<private>") {
+			t.Errorf("budget %d: %q", budget, got)
+		}
+	}
+}
+
+func TestProjectIndexPrefersMatureCards(t *testing.T) {
+	v := testVaultAt(t, t.TempDir())
+	now := time.Now()
+	for _, card := range []Card{
+		{ID: "verified-a", Type: TypeRule, Maturity: MaturityVerified},
+		{ID: "verified-b", Type: TypeRule, Maturity: MaturityVerified},
+		{ID: "verified-new", Type: TypeRule, Maturity: MaturityVerified},
+		{ID: "implemented", Type: TypeCorrection, Maturity: MaturityImplemented},
+		{ID: "confirmed", Type: TypeRule, Maturity: MaturityConfirmed},
+		{ID: "mature-roadmap", Type: TypeDecision, Maturity: MaturityImplemented},
+	} {
+		card.Project, card.Title, card.TopicKey = "demo", card.ID, card.ID
+		cardTime := now
+		if card.ID == "verified-new" {
+			cardTime = now.Add(time.Hour)
+		}
+		writeRecallFixture(t, v, card, cardTime)
+	}
+	for i := range 6 {
+		id := fmt.Sprintf("draft-%d", i)
+		writeRecallFixture(t, v, Card{ID: id, Project: "demo", TopicKey: id, Title: id, Type: TypeRule,
+			Maturity: MaturityDiscussed}, now.Add(time.Duration(i+2)*time.Hour))
+	}
+	if _, err := v.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	index, err := os.ReadFile(filepath.Join(v.projectBaseDir("demo"), "INDEX.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(index)
+	previous := -1
+	for _, marker := range []string{"[verified-new]", "[verified-a]", "[verified-b]", "[implemented]", "[confirmed]", "[draft-5]", "## 活跃知识卡路标", "[mature-roadmap]", "[draft-4]"} {
+		if i := strings.Index(text, marker); i <= previous {
+			t.Fatalf("misplaced %q in %s", marker, text)
+		} else {
+			previous = i
+		}
 	}
 }

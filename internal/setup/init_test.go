@@ -80,8 +80,12 @@ func TestInitDryRunApplyAndIdempotency(t *testing.T) {
 	if err != nil {
 		t.Fatalf("missing codex hooks.json: %v", err)
 	}
-	if !strings.Contains(string(rawCodexHooks), "/usr/local/bin/qmemory hook --async") {
+	if !strings.Contains(string(rawCodexHooks), "/usr/local/bin/qmemory hook --async") ||
+		!strings.Contains(string(rawCodexHooks), "/usr/local/bin/qmemory recall --hook --client codex") {
 		t.Fatalf("unexpected codex hooks.json:\n%s", string(rawCodexHooks))
+	}
+	if !strings.Contains(string(rawClaude), "/usr/local/bin/qmemory recall --hook --client claude") {
+		t.Fatalf("expected claude UserPromptSubmit recall hook:\n%s", string(rawClaude))
 	}
 
 	// 3. Re-running apply is strictly idempotent

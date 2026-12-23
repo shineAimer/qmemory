@@ -667,3 +667,69 @@ func TestRunScanCodexIdempotencyMinAgeSubagentAndClientReport(t *testing.T) {
 		t.Fatalf("expected report to include client breakdown for codex-wsl:\n%s", repBuf.String())
 	}
 }
+
+func TestRunRecallCLIAndHookMode(t *testing.T) {
+	base := t.TempDir()
+	vaultDir := filepath.Join(base, "vault")
+	v, err := store.OpenVault(vaultDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
+	if _, err := v.UpsertCard(store.Card{
+		ID: "RUL-20261223-ref001", Project: "acme-app", TopicKey: "billing/refund-freeze",
+		Type: store.TypeRule, Maturity: store.MaturityVerified,
+		Title:      "课包退款必须复用 refund:manual 权限并冻结余额",
+		Conclusion: "退款审批期间禁止返课并校验 refund:manual 权限。",
+	}, false, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v.UpsertCard(store.Card{
+		ID: "RUL-20261223-sec999", Project: "other-app", TopicKey: "billing/refund-freeze",
+		Type: store.TypeRule, Maturity: store.MaturityVerified,
+		Title:      "其他项目机密退款规则",
+		Conclusion: "不得跨项目泄露 refund:manual 规则。",
+	}, false, now); err != nil {
+		t.Fatal(err)
+	}
+	_ = v.Close()
+
+	// 1. Hook mode on relevant prompt returns hookSpecificOutput.additionalContext without cross-project leak.
+	var hookBuf bytes.Buffer
+	inJSON := `{"prompt":"帮我看下课包退款的 refund:manual 权限和冻结逻辑","cwd":"/home/demo/projects/acme-app"}`
+	if err := runRecallTo([]string{"--hook", "--client", "codex-wsl", "--vault", vaultDir}, strings.NewReader(inJSON), &hookBuf); err != nil {
+		t.Fatalf("runRecallTo hook hit: %v", err)
+	}
+	var hookResp struct {
+		HookSpecificOutput struct {
+			HookEventName     string `json:"hookEventName"`
+			AdditionalContext string `json:"additionalContext"`
+		} `json:"hookSpecificOutput"`
+	}
+	if err := json.Unmarshal(hookBuf.Bytes(), &hookResp); err != nil {
+		t.Fatalf("unmarshal hook response: %v\n%s", err, hookBuf.String())
+	}
+	if hookResp.HookSpecificOutput.HookEventName != "UserPromptSubmit" ||
+		!strings.Contains(hookResp.HookSpecificOutput.AdditionalContext, "RUL-20261223-ref001") ||
+		strings.Contains(hookResp.HookSpecificOutput.AdditionalContext, "RUL-20261223-sec999") {
+		t.Fatalf("unexpected hook recall output: %+v", hookResp)
+	}
+
+	// 2. Hook mode on trivial chitchat returns empty JSON {}.
+	var quietBuf bytes.Buffer
+	if err := runRecallTo([]string{"--hook", "--client", "codex-wsl", "--vault", vaultDir}, strings.NewReader(`{"prompt":"好的，可以的","cwd":"/home/demo/projects/acme-app"}`), &quietBuf); err != nil {
+		t.Fatalf("runRecallTo hook quiet: %v", err)
+	}
+	if strings.TrimSpace(quietBuf.String()) != "{}" {
+		t.Fatalf("expected {} on trivial prompt, got: %s", quietBuf.String())
+	}
+
+	// 3. Report includes proactive recall telemetry section.
+	var repBuf bytes.Buffer
+	if err := runReportTo([]string{"--vault", vaultDir, "--days", "1"}, &repBuf); err != nil {
+		t.Fatalf("runReportTo: %v", err)
+	}
+	if !strings.Contains(repBuf.String(), "[主动任务召回") || !strings.Contains(repBuf.String(), "触发：2 次 | 命中：1 次") {
+		t.Fatalf("expected recall metrics in report:\n%s", repBuf.String())
+	}
+}

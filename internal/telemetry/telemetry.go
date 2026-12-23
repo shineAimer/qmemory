@@ -222,9 +222,19 @@ type HookStats struct {
 	durationMS    int64
 }
 
+type RecallStats struct {
+	Prompts       int     `json:"prompts"`
+	Hits          int     `json:"hits"`
+	HitRate       float64 `json:"hit_rate"`
+	InjectedBytes int     `json:"injected_bytes"`
+	AvgMS         float64 `json:"avg_ms"`
+	durationMS    int64
+}
+
 type ProjectStats struct {
-	MCP  MCPStats  `json:"mcp"`
-	Hook HookStats `json:"hook"`
+	MCP    MCPStats    `json:"mcp"`
+	Hook   HookStats   `json:"hook"`
+	Recall RecallStats `json:"recall,omitempty"`
 }
 
 type Count struct {
@@ -236,6 +246,7 @@ type Summary struct {
 	Days              int                     `json:"days"`
 	MCP               MCPStats                `json:"mcp"`
 	Hook              HookStats               `json:"hook"`
+	Recall            RecallStats             `json:"recall,omitempty"`
 	ByProject         map[string]ProjectStats `json:"by_project"`
 	ByClient          map[string]ProjectStats `json:"by_client,omitempty"`
 	TopReadCards      []Count                 `json:"top_read_cards"`
@@ -270,6 +281,14 @@ func (stats *ProjectStats) add(ev Event) {
 		}
 	case "mcp_record", "mcp_write":
 		mcp.Writes++
+	case "recall":
+		stats.Recall.Prompts++
+		if ev.Hit || ev.Hits > 0 {
+			stats.Recall.Hits++
+			stats.Recall.InjectedBytes += ev.IndexBytes
+		}
+		stats.Recall.durationMS += ev.DurationMS
+		return
 	case "hook":
 		hook.Created += ev.Created
 		hook.Refined += ev.Refined
@@ -312,6 +331,10 @@ func (stats *ProjectStats) finish() {
 	}
 	if hook.events > 0 {
 		hook.AvgMS = float64(hook.durationMS) / float64(hook.events)
+	}
+	if stats.Recall.Prompts > 0 {
+		stats.Recall.HitRate = float64(stats.Recall.Hits) / float64(stats.Recall.Prompts)
+		stats.Recall.AvgMS = float64(stats.Recall.durationMS) / float64(stats.Recall.Prompts)
 	}
 }
 
@@ -361,7 +384,7 @@ func Summarize(events []Event, days int) Summary {
 		}
 	}
 	total.finish()
-	result.MCP, result.Hook = total.MCP, total.Hook
+	result.MCP, result.Hook, result.Recall = total.MCP, total.Hook, total.Recall
 	for name, project := range result.ByProject {
 		project.finish()
 		result.ByProject[name] = project

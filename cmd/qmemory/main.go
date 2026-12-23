@@ -77,6 +77,8 @@ func main() {
 		err = runSync(args)
 	case "search":
 		err = runSearch(args)
+	case "recall":
+		err = runRecall(args)
 	case "read":
 		err = runRead(args)
 	case "status":
@@ -1305,6 +1307,121 @@ func runSearch(args []string) error {
 	return nil
 }
 
+func parseRecallHookPayload(raw []byte) (prompt string, cwd string) {
+	if len(strings.TrimSpace(string(raw))) == 0 {
+		return "", ""
+	}
+	var payload map[string]any
+	if json.Unmarshal(raw, &payload) != nil {
+		return "", ""
+	}
+	for _, k := range []string{"prompt", "user_prompt", "userPrompt", "message", "input"} {
+		if v, ok := payload[k].(string); ok && strings.TrimSpace(v) != "" {
+			prompt = v
+			break
+		}
+	}
+	for _, k := range []string{"cwd", "workingDirectory", "workspaceRoot"} {
+		if v, ok := payload[k].(string); ok && strings.TrimSpace(v) != "" {
+			cwd = ingest.TranslateHostPath(v)
+			break
+		}
+	}
+	return prompt, cwd
+}
+
+func runRecall(args []string) error {
+	return runRecallTo(args, os.Stdin, os.Stdout)
+}
+
+func runRecallTo(args []string, in io.Reader, out io.Writer) error {
+	start := time.Now()
+	fs := flag.NewFlagSet("recall", flag.ContinueOnError)
+	vaultDir := fs.String("vault", "", "Vault directory")
+	cwdFlag := fs.String("cwd", "", "Working directory scope")
+	clientFlag := fs.String("client", "", "Optional client label for telemetry (e.g. claude, codex)")
+	hookMode := fs.Bool("hook", false, "UserPromptSubmit hook mode: read prompt JSON from stdin and emit hookSpecificOutput JSON")
+	limit := fs.Int("limit", 3, "Max recommended cards (1-5)")
+	maxRunes := fs.Int("max-runes", 520, "Max runes of formatted recommendation context")
+	jsonOut := fs.Bool("json", false, "Output structured RecallResponse JSON (CLI mode)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	prompt := strings.TrimSpace(strings.Join(fs.Args(), " "))
+	cwd := strings.TrimSpace(*cwdFlag)
+	if *hookMode {
+		raw, _ := io.ReadAll(io.LimitReader(in, 512<<10))
+		hp, hcwd := parseRecallHookPayload(raw)
+		if prompt == "" {
+			prompt = strings.TrimSpace(hp)
+		}
+		if cwd == "" {
+			cwd = hcwd
+		}
+		if prompt == "" {
+			_, _ = fmt.Fprintln(out, "{}")
+			return nil
+		}
+	}
+
+	vault, err := openDefaultVault(*vaultDir)
+	if err != nil {
+		if *hookMode {
+			_, _ = fmt.Fprintln(out, "{}")
+			return nil
+		}
+		return err
+	}
+	defer vault.Close()
+
+	_, scope := resolveWorkingScope(cwd)
+	res, err := vault.RecommendForPrompt(scope, prompt, *limit)
+	if err != nil {
+		if *hookMode {
+			_, _ = fmt.Fprintln(out, "{}")
+			return nil
+		}
+		return err
+	}
+
+	ctxText := store.FormatRecallContext(res, *maxRunes)
+	_ = telemetry.Append(vault.Root(), telemetry.Event{
+		Kind:       "recall",
+		Client:     strings.TrimSpace(*clientFlag),
+		Project:    scope[0],
+		Query:      prompt,
+		Hits:       len(res.Hits),
+		Hit:        len(res.Hits) > 0,
+		IndexBytes: len(ctxText),
+		DurationMS: time.Since(start).Milliseconds(),
+	})
+
+	if *hookMode {
+		if ctxText == "" {
+			_, _ = fmt.Fprintln(out, "{}")
+			return nil
+		}
+		b, _ := json.Marshal(map[string]any{
+			"hookSpecificOutput": map[string]any{
+				"hookEventName":     "UserPromptSubmit",
+				"additionalContext": ctxText,
+			},
+		})
+		_, err = fmt.Fprintln(out, string(b))
+		return err
+	}
+	if *jsonOut {
+		b, _ := json.MarshalIndent(res, "", "  ")
+		_, err = fmt.Fprintln(out, string(b))
+		return err
+	}
+	if ctxText != "" {
+		_, err = fmt.Fprintln(out, ctxText)
+	}
+	return err
+}
+
 func runRead(args []string) error {
 	fs := flag.NewFlagSet("read", flag.ContinueOnError)
 	vaultDir := fs.String("vault", "", "Vault directory")
@@ -1536,8 +1653,14 @@ func runReportTo(args []string, out io.Writer) error {
 	fmt.Fprintln(out)
 
 	fmt.Fprintf(out, "[后台自动沉淀（Stop Hook）]\n")
-	fmt.Fprintf(out, "  新建：%d | 原地更新：%d | 替代旧卡：%d | 防抖合并：%d | 跳过：%d | 报错：%d | 丢弃幻觉引文：%d | 均耗：%.0f ms\n\n",
+	fmt.Fprintf(out, "  新建：%d | 原地更新：%d | 替代旧卡：%d | 防抖合并：%d | 跳过：%d | 报错：%d | 丢弃幻觉引文：%d | 均耗：%.0f ms\n",
 		sum.Hook.Created, sum.Hook.Refined, sum.Hook.Superseded, sum.Hook.Debounced, sum.Hook.Skipped, sum.Hook.Errors, sum.Hook.QuotesDropped, sum.Hook.AvgMS)
+	if sum.Recall.Prompts > 0 {
+		fmt.Fprintf(out, "\n[主动任务召回（UserPromptSubmit / recall）]\n")
+		fmt.Fprintf(out, "  触发：%d 次 | 命中：%d 次（命中率 %.1f%%）| 累计注入：%d 字节 | 平均耗时：%.1f ms\n",
+			sum.Recall.Prompts, sum.Recall.Hits, sum.Recall.HitRate*100, sum.Recall.InjectedBytes, sum.Recall.AvgMS)
+	}
+	fmt.Fprintln(out)
 
 	if len(sum.ByClient) > 0 {
 		fmt.Fprintf(out, "[分客户端活跃度]\n")
@@ -1900,6 +2023,7 @@ Commands:
   qmemory index    [--cwd <dir>] [--vault <dir>]
   qmemory sync     [--rebuild] [--vault <dir>]
   qmemory search   [--cwd <dir>] [--limit <n>] [--archived] <query>
+  qmemory recall   [--hook] [--cwd <dir>] [--client <name>] [--limit 3] [--max-runes 520] [--json] [--vault <dir>] [prompt...]
   qmemory read     [--cwd <dir>] [--history] <card-id>
   qmemory status   [--vault <dir>]
   qmemory report   [--days 7] [--stale-days 14] [--cwd <dir>] [--fix-links] [--json | --html] [--out <file>] [--vault <dir>]`)
