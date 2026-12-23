@@ -51,6 +51,8 @@ func main() {
 		err = runMCP(args)
 	case "backfill":
 		err = runBackfill(ctx, args)
+	case "scan":
+		err = runScan(ctx, args)
 	case "hook":
 		// Stop hooks must never fail or block the host AI client
 		isWorker, hookErr := runHook(ctx, args)
@@ -127,6 +129,7 @@ func runMCP(args []string) error {
 	fs := flag.NewFlagSet("mcp", flag.ContinueOnError)
 	vaultDir := fs.String("vault", "", "Vault directory (defaults to QMEMORY_HOME or ~/.local/share/qmemory/vault)")
 	cwdFlag := fs.String("cwd", "", "Working directory to lock project scope (defaults to process CWD)")
+	clientFlag := fs.String("client", "", "Optional client label for telemetry (e.g. codex-wsl, codex-win)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -144,6 +147,9 @@ func runMCP(args []string) error {
 	srv := mcp.NewServer(vault, cwd)
 	if explicitCWD {
 		srv.DisableInitNarrowing()
+	}
+	if strings.TrimSpace(*clientFlag) != "" {
+		srv.SetClient(*clientFlag)
 	}
 	return srv.ServeStdio(os.Stdin, os.Stdout)
 }
@@ -649,12 +655,14 @@ func runHook(ctx context.Context, args []string) (isWorker bool, err error) {
 		}
 		return fresh, nil
 	}
+	clientLabel := backfill.ClientForTranscriptPath(rec.Source, tPath)
 	unlockSession, latestRec, latestDigest, lockAction := acquireHookSessionLock(ctx, vault, proj, sKey, cooldown, rec, digest, reparse)
 	if lockAction != "proceed" || unlockSession == nil {
 		switch lockAction {
 		case "debounced":
 			_ = telemetry.Append(vault.Root(), telemetry.Event{
 				Kind:       "hook",
+				Client:     clientLabel,
 				Project:    proj,
 				SessionKey: sKey,
 				Action:     "debounced",
@@ -670,6 +678,7 @@ func runHook(ctx context.Context, args []string) (isWorker bool, err error) {
 			appendHookLog(vault.Root(), fmt.Sprintf("hook_queued session=%s project=%s reason=lock_busy", sKey, proj))
 			_ = telemetry.Append(vault.Root(), telemetry.Event{
 				Kind:       "hook",
+				Client:     clientLabel,
 				Project:    proj,
 				SessionKey: sKey,
 				Action:     "queued",
@@ -703,6 +712,7 @@ func runHook(ctx context.Context, args []string) (isWorker bool, err error) {
 		appendHookLog(vault.Root(), fmt.Sprintf("hook_error session=%s project=%s err=%v", sKey, proj, err))
 		_ = telemetry.Append(vault.Root(), telemetry.Event{
 			Kind:       "hook",
+			Client:     clientLabel,
 			Project:    proj,
 			SessionKey: sKey,
 			Action:     "error",
@@ -731,6 +741,7 @@ func runHook(ctx context.Context, args []string) (isWorker bool, err error) {
 	appendHookLog(vault.Root(), fmt.Sprintf("hook_ok session=%s project=%s created=%d refined=%d superseded=%d dropped=%d", sKey, proj, st.Created, st.Refined, st.Superseded, st.QuotesDropped))
 	_ = telemetry.Append(vault.Root(), telemetry.Event{
 		Kind:          "hook",
+		Client:        clientLabel,
 		Project:       proj,
 		SessionKey:    sKey,
 		Action:        action,
@@ -741,6 +752,281 @@ func runHook(ctx context.Context, args []string) (isWorker bool, err error) {
 		DurationMS:    durMS,
 	})
 	return *workerFlag, markErr
+}
+
+type scanReport struct {
+	Source         string         `json:"source"`
+	ScannedFiles   int            `json:"scanned_files"`
+	SkippedOld     int            `json:"skipped_old"`
+	SkippedActive  int            `json:"skipped_active"`
+	SkippedSub     int            `json:"skipped_subagent"`
+	SkippedSandbox int            `json:"skipped_sandbox"`
+	SkippedEmpty   int            `json:"skipped_empty"`
+	SkippedAlready int            `json:"skipped_already_ingested"`
+	SkippedBusy    int            `json:"skipped_busy"`
+	Matched        int            `json:"matched"`
+	Processed      int            `json:"processed"`
+	Created        int            `json:"created"`
+	Refined        int            `json:"refined"`
+	Superseded     int            `json:"superseded"`
+	QuotesDropped  int            `json:"quotes_dropped"`
+	Errors         int            `json:"errors"`
+	DryRun         bool           `json:"dry_run,omitempty"`
+	ByClient       map[string]int `json:"by_client,omitempty"`
+	ByProject      map[string]int `json:"by_project,omitempty"`
+}
+
+func runScan(ctx context.Context, args []string) error {
+	return runScanTo(ctx, args, os.Stdout)
+}
+
+func runScanTo(ctx context.Context, args []string, out io.Writer) error {
+	fs := flag.NewFlagSet("scan", flag.ContinueOnError)
+	vaultDir := fs.String("vault", "", "Vault directory")
+	source := fs.String("source", "codex", "Transcript source to scan: codex|claude|antigravity|all")
+	since := fs.Duration("since", 24*time.Hour, "Only inspect transcript files modified within this window (0 = no upper age limit)")
+	minAge := fs.Duration("min-age", 45*time.Second, "Skip files modified more recently than this quiet window so active turns finish writing")
+	projectFilter := fs.String("project", "", "Optional project slug filter")
+	limit := fs.Int("limit", 0, "Maximum sessions to distill per run (0 = unlimited)")
+	dryRun := fs.Bool("dry-run", false, "Discover and classify without calling LLM or mutating vault")
+	var files multiStringFlag
+	fs.Var(&files, "file", "Explicit transcript JSONL path (repeatable)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	src := strings.ToLower(strings.TrimSpace(*source))
+	switch src {
+	case "", "codex", "claude", "antigravity", "all":
+		if src == "" {
+			src = "codex"
+		}
+	default:
+		return fmt.Errorf("unsupported --source %q (supported: codex, claude, antigravity, all)", src)
+	}
+
+	vault, err := openDefaultVault(*vaultDir)
+	if err != nil {
+		return err
+	}
+	defer vault.Close()
+
+	var paths []string
+	if len(files) > 0 {
+		for _, f := range files {
+			if tf := ingest.TranslateHostPath(f); tf != "" {
+				paths = append(paths, tf)
+			}
+		}
+	} else {
+		paths = backfill.DiscoverPathsBySource(src)
+	}
+
+	filterSlug := ""
+	if strings.TrimSpace(*projectFilter) != "" {
+		filterSlug = store.SanitizeProjectSlug(*projectFilter)
+	}
+
+	type scanCandidate struct {
+		path   string
+		proj   string
+		client string
+		sKey   string
+		digest string
+		rec    *ingest.SessionRecord
+	}
+
+	rep := scanReport{
+		Source:       src,
+		ScannedFiles: len(paths),
+		DryRun:       *dryRun,
+		ByClient:     make(map[string]int),
+		ByProject:    make(map[string]int),
+	}
+	now := time.Now().UTC()
+	var cands []scanCandidate
+	seenDigest := make(map[string]bool)
+
+	for _, p := range paths {
+		st, statErr := os.Stat(p)
+		if statErr != nil || !st.Mode().IsRegular() {
+			continue
+		}
+		age := now.Sub(st.ModTime().UTC())
+		if *since > 0 && age > *since {
+			rep.SkippedOld++
+			continue
+		}
+		if *minAge > 0 && age < *minAge {
+			rep.SkippedActive++
+			continue
+		}
+
+		rec, parseErr := ingest.ParseTranscript(p)
+		if parseErr != nil {
+			rep.Errors++
+			continue
+		}
+		if rec.IsSubagent {
+			rep.SkippedSub++
+			continue
+		}
+		if extract.ShouldPreSkip(rec) {
+			rep.SkippedEmpty++
+			continue
+		}
+		if ingest.IsScratchPath(rec.CWD) {
+			rep.SkippedSandbox++
+			continue
+		}
+		proj := "personal"
+		if strings.TrimSpace(rec.CWD) != "" {
+			slug, _, skip := ingest.ResolveProject(rec.CWD)
+			if skip {
+				rep.SkippedSandbox++
+				continue
+			}
+			proj = store.SanitizeProjectSlug(slug)
+		}
+		if filterSlug != "" && proj != filterSlug {
+			continue
+		}
+		if rec.StartedAt.IsZero() {
+			rec.StartedAt = st.ModTime().UTC()
+		}
+
+		sKey := fmt.Sprintf("%s:%s", rec.Source, rec.SessionID)
+		digest := hookDigest(proj, rec)
+		if seenDigest[digest] {
+			rep.SkippedAlready++
+			continue
+		}
+		seenDigest[digest] = true
+
+		if already, aErr := vault.IsSessionIngested(sKey, digest); aErr == nil && already {
+			rep.SkippedAlready++
+			continue
+		}
+
+		client := backfill.ClientForTranscriptPath(rec.Source, p)
+		cands = append(cands, scanCandidate{
+			path:   p,
+			proj:   proj,
+			client: client,
+			sKey:   sKey,
+			digest: digest,
+			rec:    rec,
+		})
+	}
+
+	sort.SliceStable(cands, func(i, j int) bool {
+		if !cands[i].rec.StartedAt.Equal(cands[j].rec.StartedAt) {
+			return cands[i].rec.StartedAt.Before(cands[j].rec.StartedAt)
+		}
+		return cands[i].sKey < cands[j].sKey
+	})
+
+	rep.Matched = len(cands)
+	if *dryRun {
+		for _, c := range cands {
+			rep.ByClient[c.client]++
+			rep.ByProject[c.proj]++
+		}
+		b, _ := json.MarshalIndent(rep, "", "  ")
+		_, err = fmt.Fprintln(out, string(b))
+		return err
+	}
+
+	ext := extract.NewExtractor(extract.ConfigFromEnv())
+	for _, c := range cands {
+		if *limit > 0 && rep.Processed >= *limit {
+			break
+		}
+		if ctx.Err() != nil {
+			break
+		}
+		unlock, busy := tryLockSessionIngest(vault.Root(), c.sKey)
+		if busy || unlock == nil {
+			rep.SkippedBusy++
+			continue
+		}
+		if already, aErr := vault.IsSessionIngested(c.sKey, c.digest); aErr == nil && already {
+			unlock()
+			rep.SkippedAlready++
+			continue
+		}
+
+		llmStart := time.Now()
+		st, ingestErr := backfill.IngestSingleSessionAt(ctx, vault, ext, c.proj, c.path, c.rec, llmStart.UTC())
+		durMS := time.Since(llmStart).Milliseconds()
+		if ingestErr != nil {
+			unlock()
+			_ = vault.RecordFailedHook(store.FailedHook{
+				SessionKey:     c.sKey,
+				Project:        c.proj,
+				TranscriptPath: c.path,
+				CWDHint:        c.rec.CWD,
+				LastError:      ingestErr.Error(),
+			})
+			appendHookLog(vault.Root(), fmt.Sprintf("scan_error client=%s session=%s project=%s err=%v", c.client, c.sKey, c.proj, ingestErr))
+			_ = telemetry.Append(vault.Root(), telemetry.Event{
+				Kind:       "hook",
+				Client:     c.client,
+				Project:    c.proj,
+				SessionKey: c.sKey,
+				Action:     "error",
+				DurationMS: durMS,
+				Error:      ingestErr.Error(),
+			})
+			rep.Errors++
+			continue
+		}
+
+		totalMut := st.Created + st.Refined + st.Superseded
+		if markErr := vault.MarkSessionIngested(c.sKey, c.rec.Source, c.proj, c.path, c.digest, totalMut); markErr != nil {
+			unlock()
+			_ = vault.RecordFailedHook(store.FailedHook{
+				SessionKey:     c.sKey,
+				Project:        c.proj,
+				TranscriptPath: c.path,
+				CWDHint:        c.rec.CWD,
+				LastError:      "mark ingested: " + markErr.Error(),
+			})
+			rep.Errors++
+			continue
+		}
+		unlock()
+
+		_ = vault.ClearFailedHook(c.sKey)
+		action := "skipped"
+		if totalMut > 0 {
+			action = "saved"
+		}
+		appendHookLog(vault.Root(), fmt.Sprintf("scan_ok client=%s session=%s project=%s created=%d refined=%d superseded=%d dropped=%d", c.client, c.sKey, c.proj, st.Created, st.Refined, st.Superseded, st.QuotesDropped))
+		_ = telemetry.Append(vault.Root(), telemetry.Event{
+			Kind:          "hook",
+			Client:        c.client,
+			Project:       c.proj,
+			SessionKey:    c.sKey,
+			Action:        action,
+			Created:       st.Created,
+			Refined:       st.Refined,
+			Superseded:    st.Superseded,
+			QuotesDropped: st.QuotesDropped,
+			DurationMS:    durMS,
+		})
+		rep.Processed++
+		rep.Created += st.Created
+		rep.Refined += st.Refined
+		rep.Superseded += st.Superseded
+		rep.QuotesDropped += st.QuotesDropped
+		rep.ByClient[c.client]++
+		rep.ByProject[c.proj]++
+	}
+
+	b, _ := json.MarshalIndent(rep, "", "  ")
+	_, err = fmt.Fprintln(out, string(b))
+	return err
 }
 
 type retryReport struct {
@@ -866,6 +1152,7 @@ func runRetryTo(ctx context.Context, args []string, out io.Writer) error {
 			continue
 		}
 
+		clientLabel := backfill.ClientForTranscriptPath(rec.Source, tPath)
 		llmStart := time.Now()
 		st, ingestErr := backfill.IngestSingleSessionAt(ctx, vault, ext, proj, tPath, rec, llmStart.UTC())
 		durMS := time.Since(llmStart).Milliseconds()
@@ -881,6 +1168,7 @@ func runRetryTo(ctx context.Context, args []string, out io.Writer) error {
 			appendHookLog(vault.Root(), fmt.Sprintf("retry_error session=%s project=%s err=%v", sKey, proj, ingestErr))
 			_ = telemetry.Append(vault.Root(), telemetry.Event{
 				Kind:       "hook",
+				Client:     clientLabel,
 				Project:    proj,
 				SessionKey: sKey,
 				Action:     "error",
@@ -917,6 +1205,7 @@ func runRetryTo(ctx context.Context, args []string, out io.Writer) error {
 		appendHookLog(vault.Root(), fmt.Sprintf("retry_ok session=%s project=%s created=%d refined=%d superseded=%d dropped=%d", sKey, proj, st.Created, st.Refined, st.Superseded, st.QuotesDropped))
 		_ = telemetry.Append(vault.Root(), telemetry.Event{
 			Kind:          "hook",
+			Client:        clientLabel,
 			Project:       proj,
 			SessionKey:    sKey,
 			Action:        action,
@@ -1249,6 +1538,22 @@ func runReportTo(args []string, out io.Writer) error {
 	fmt.Fprintf(out, "[后台自动沉淀（Stop Hook）]\n")
 	fmt.Fprintf(out, "  新建：%d | 原地更新：%d | 替代旧卡：%d | 防抖合并：%d | 跳过：%d | 报错：%d | 丢弃幻觉引文：%d | 均耗：%.0f ms\n\n",
 		sum.Hook.Created, sum.Hook.Refined, sum.Hook.Superseded, sum.Hook.Debounced, sum.Hook.Skipped, sum.Hook.Errors, sum.Hook.QuotesDropped, sum.Hook.AvgMS)
+
+	if len(sum.ByClient) > 0 {
+		fmt.Fprintf(out, "[分客户端活跃度]\n")
+		cNames := make([]string, 0, len(sum.ByClient))
+		for k := range sum.ByClient {
+			cNames = append(cNames, k)
+		}
+		sort.Strings(cNames)
+		for _, name := range cNames {
+			cs := sum.ByClient[name]
+			fmt.Fprintf(out, "  - %s: MCP(握手=%d 检=%d[%.0f%%] 读=%d 写=%d) | Hook(新=%d 更=%d 替=%d 防抖=%d 错=%d)\n",
+				name, cs.MCP.Handshakes, cs.MCP.Searches, cs.MCP.HitRate*100, cs.MCP.Reads, cs.MCP.Writes,
+				cs.Hook.Created, cs.Hook.Refined, cs.Hook.Superseded, cs.Hook.Debounced, cs.Hook.Errors)
+		}
+		fmt.Fprintln(out)
+	}
 
 	if len(sum.ByProject) > 0 {
 		fmt.Fprintf(out, "[分项目活跃度]\n")
@@ -1586,10 +1891,11 @@ Commands:
   qmemory init     [--client all|claude|codex|cursor] [--apply] [--bin <path>] [--json]
   qmemory ui       [--addr 127.0.0.1:8787] [--days 7] [--stale-days 14] [--vault <dir>]
   qmemory backfill [--project <slug>] [--limit <n>] [--file <jsonl>] [--dry-run]
+  qmemory scan     [--source codex|claude|antigravity|all] [--since 24h] [--min-age 45s] [--project <slug>] [--limit <n>] [--dry-run] [--vault <dir>]
   qmemory retry    [--project <slug>] [--limit <n>] [--dry-run] [--vault <dir>]
   qmemory gc       [--project <slug>] [--stale-days 14] [--promote <id> --maturity confirmed | --quarantine <id>] [--json] [--vault <dir>]
   qmemory move     <card-id> --to <project> [--json] [--vault <dir>]
-  qmemory mcp      [--cwd <dir>] [--vault <dir>]
+  qmemory mcp      [--cwd <dir>] [--client <name>] [--vault <dir>]
   qmemory hook     [--async] [--debounce 90s] [--file <jsonl>] [--cwd <dir>] [--vault <dir>]
   qmemory index    [--cwd <dir>] [--vault <dir>]
   qmemory sync     [--rebuild] [--vault <dir>]

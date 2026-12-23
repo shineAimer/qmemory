@@ -188,3 +188,45 @@ func TestMemoryRecordRedactsSecretTopicKeyWithoutCollision(t *testing.T) {
 		t.Fatalf("expected 4 distinct cards without redacted topic_key collision, got %+v (err=%v)", cards, err)
 	}
 }
+
+func TestClientTelemetry(t *testing.T) {
+	for _, tt := range []struct {
+		name, explicit, want string
+	}{
+		{"initialize", "", "demo client"},
+		{"explicit", " " + strings.Repeat("甲A", 25) + " ", strings.Repeat("甲a", 20)},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			v, err := store.OpenVault(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer v.Close()
+
+			srv := NewServer(v, "")
+			if tt.explicit != "" {
+				srv.SetClient(tt.explicit)
+			}
+			if _, err := srv.dispatch("initialize", json.RawMessage(`{"clientInfo":{"name":" Demo Client "}}`)); err != nil {
+				t.Fatal(err)
+			}
+			srv.callTool("memory_search", json.RawMessage(`{"query":"example"}`))
+			srv.callTool("memory_read", json.RawMessage(`{"id":"missing"}`))
+			srv.callTool("memory_record", json.RawMessage(`{"title":"Example","conclusion":"Sample conclusion"}`))
+
+			events, err := telemetry.ReadWindow(v.Root(), time.Time{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			kinds := []string{"mcp_initialize", "mcp_search", "mcp_read", "mcp_record"}
+			if len(events) != len(kinds) {
+				t.Fatalf("got %d events, want %d", len(events), len(kinds))
+			}
+			for i, ev := range events {
+				if ev.Kind != kinds[i] || ev.Client != tt.want {
+					t.Errorf("event %d = (%q, %q), want (%q, %q)", i, ev.Kind, ev.Client, kinds[i], tt.want)
+				}
+			}
+		})
+	}
+}

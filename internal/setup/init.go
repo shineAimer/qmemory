@@ -261,6 +261,7 @@ func configureCursor(home, bin string, apply bool) ClientResult {
 func configureCodex(home, bin string, apply bool) ClientResult {
 	baseDir := filepath.Join(home, ".codex")
 	cfgPath := filepath.Join(baseDir, "config.toml")
+	hooksPath := filepath.Join(baseDir, "hooks.json")
 	r := ClientResult{Client: "codex", ConfigPath: cfgPath, Detected: dirExists(baseDir)}
 	if !r.Detected {
 		r.Status = "not_detected"
@@ -279,40 +280,100 @@ func configureCodex(home, bin string, apply bool) ClientResult {
 		return r
 	}
 	content := string(rawBytes)
-	if strings.Contains(content, "[mcp_servers.qmemory]") {
-		r.Status = "already_configured"
-		r.Detail = "[mcp_servers.qmemory] already present"
+	needMCP := !strings.Contains(content, "[mcp_servers.qmemory]")
+
+	hooksDoc, hooksExisted, err := readJSONObject(hooksPath)
+	if err != nil {
+		r.Status = "error"
+		r.Detail = err.Error()
 		return r
+	}
+	hooksMap, err := ensureMap(hooksDoc, "hooks")
+	if err != nil {
+		r.Status = "error"
+		r.Detail = err.Error()
+		return r
+	}
+	hookCmd := shellQuoteIfNeeded(bin) + " hook --async"
+	needHook := !hasClaudeStopHook(hooksMap, bin)
+	if needHook {
+		var stopList []any
+		if rawStop, exists := hooksMap["Stop"]; exists && rawStop != nil {
+			existing, ok := rawStop.([]any)
+			if !ok {
+				r.Status = "error"
+				r.Detail = "unexpected non-array hooks.Stop in " + hooksPath + "; refusing to overwrite"
+				return r
+			}
+			stopList = existing
+		}
+		stopList = append(stopList, map[string]any{
+			"hooks": []any{
+				map[string]any{
+					"type":    "command",
+					"command": hookCmd,
+					"timeout": 5,
+				},
+			},
+		})
+		hooksMap["Stop"] = stopList
+	}
+
+	if !needMCP && !needHook {
+		r.Status = "already_configured"
+		r.Detail = "[mcp_servers.qmemory] and hooks.json Stop hook already present"
+		return r
+	}
+	var actions []string
+	if needMCP {
+		actions = append(actions, "[mcp_servers.qmemory] in config.toml")
+	}
+	if needHook {
+		actions = append(actions, "Stop hook in hooks.json ("+hookCmd+")")
 	}
 	if !apply {
 		r.Status = "would_configure"
-		r.Detail = "will append [mcp_servers.qmemory] block"
+		r.Detail = "will add " + strings.Join(actions, " and ")
 		return r
 	}
 
-	var backup string
-	if existed {
-		backup = cfgPath + ".qmemory.bak"
-		if bErr := writeAtomic(backup, rawBytes, 0o600); bErr != nil {
+	var backups []string
+	if needMCP {
+		if existed {
+			backup := cfgPath + ".qmemory.bak"
+			if bErr := writeAtomic(backup, rawBytes, 0o600); bErr != nil {
+				r.Status = "error"
+				r.Detail = "backup failed: " + bErr.Error()
+				return r
+			}
+			backups = append(backups, backup)
+		}
+		block := fmt.Sprintf("\n[mcp_servers.qmemory]\ncommand = %q\nargs = [\"mcp\", \"--client\", \"codex\"]\n", bin)
+		if strings.TrimSpace(content) == "" {
+			block = strings.TrimLeft(block, "\n")
+		} else if !strings.HasSuffix(content, "\n") {
+			block = "\n" + block
+		}
+		if wErr := writeAtomic(cfgPath, []byte(content+block), 0o600); wErr != nil {
 			r.Status = "error"
-			r.Detail = "backup failed: " + bErr.Error()
+			r.Detail = wErr.Error()
 			return r
 		}
 	}
-	block := fmt.Sprintf("\n[mcp_servers.qmemory]\ncommand = %q\nargs = [\"mcp\"]\n", bin)
-	if strings.TrimSpace(content) == "" {
-		block = strings.TrimLeft(block, "\n")
-	} else if !strings.HasSuffix(content, "\n") {
-		block = "\n" + block
-	}
-	if wErr := writeAtomic(cfgPath, []byte(content+block), 0o600); wErr != nil {
-		r.Status = "error"
-		r.Detail = wErr.Error()
-		return r
+	if needHook {
+		hBackup, wErr := writeJSONWithBackup(hooksPath, hooksDoc, hooksExisted)
+		if wErr != nil {
+			r.Status = "error"
+			r.Detail = wErr.Error()
+			return r
+		}
+		if hBackup != "" {
+			backups = append(backups, hBackup)
+		}
 	}
 	r.Status = "configured"
-	r.BackupPath = backup
-	r.Detail = "appended [mcp_servers.qmemory]"
+	r.BackupPath = strings.Join(backups, ", ")
+	r.Detail = "configured " + strings.Join(actions, " and ")
 	return r
 }
 

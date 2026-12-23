@@ -23,6 +23,8 @@ type Server struct {
 	allowedScope    []string
 	allowInitNarrow bool
 	initialized     bool
+	client          string
+	clientExplicit  bool
 }
 
 // NewServer creates an MCP server locked to the project resolved from `startupCWD`.
@@ -46,6 +48,19 @@ func NewServer(vault *store.Vault, startupCWD string) *Server {
 		allowedScope:    scope,
 		allowInitNarrow: !startupSkipped && proj == "personal",
 	}
+}
+
+// SetClient overrides the client name reported during initialization.
+func (s *Server) SetClient(name string) {
+	s.client = normalizeClient(name)
+	s.clientExplicit = true
+}
+
+func normalizeClient(name string) string {
+	name, _ = ingest.Redact(name)
+	name = strings.ToLower(strings.TrimSpace(name))
+	runes := []rune(name)
+	return string(runes[:min(len(runes), 40)])
 }
 
 // DisableInitNarrowing prevents MCP initialize workspace parameters from narrowing a "personal" scope.
@@ -255,6 +270,9 @@ func (s *Server) dispatch(method string, params json.RawMessage) (any, *rpcError
 	case "initialize":
 		start := time.Now()
 		var p struct {
+			ClientInfo struct {
+				Name string `json:"name"`
+			} `json:"clientInfo"`
 			ProtocolVersion  string `json:"protocolVersion"`
 			RootURI          string `json:"rootUri"`
 			RootPath         string `json:"rootPath"`
@@ -264,6 +282,9 @@ func (s *Server) dispatch(method string, params json.RawMessage) (any, *rpcError
 			} `json:"workspaceFolders"`
 		}
 		_ = json.Unmarshal(params, &p)
+		if !s.clientExplicit {
+			s.client = normalizeClient(p.ClientInfo.Name)
+		}
 		cands := []string{p.RootURI, p.RootPath, p.CWD}
 		for _, wf := range p.WorkspaceFolders {
 			cands = append(cands, wf.URI)
@@ -276,6 +297,7 @@ func (s *Server) dispatch(method string, params json.RawMessage) (any, *rpcError
 		instr, idxBytes := s.buildInitializeInstructions()
 		_ = telemetry.Append(s.vault.Root(), telemetry.Event{
 			Kind:       "mcp_initialize",
+			Client:     s.client,
 			Project:    s.lockedProject,
 			Hit:        idxBytes > 0,
 			IndexBytes: idxBytes,
@@ -441,6 +463,7 @@ func (s *Server) callTool(name string, rawArgs json.RawMessage) map[string]any {
 		res, err := s.vault.Search(s.allowedScope, args.Query, args.Limit, args.IncludeArchived)
 		ev := telemetry.Event{
 			Kind:       "mcp_search",
+			Client:     s.client,
 			Project:    s.lockedProject,
 			Query:      args.Query,
 			DurationMS: time.Since(start).Milliseconds(),
@@ -467,6 +490,7 @@ func (s *Server) callTool(name string, rawArgs json.RawMessage) map[string]any {
 		res, err := s.vault.ReadCard(s.allowedScope, args.ID, args.IncludeHistory)
 		ev := telemetry.Event{
 			Kind:       "mcp_read",
+			Client:     s.client,
 			Project:    s.lockedProject,
 			CardID:     strings.TrimSpace(args.ID),
 			DurationMS: time.Since(start).Milliseconds(),
@@ -533,6 +557,7 @@ func (s *Server) callTool(name string, rawArgs json.RawMessage) map[string]any {
 		}, args.Supersede, time.Now().UTC())
 		ev := telemetry.Event{
 			Kind:       "mcp_record",
+			Client:     s.client,
 			Project:    targetProj,
 			DurationMS: time.Since(start).Milliseconds(),
 		}

@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -552,5 +553,117 @@ func TestRunUIRejectsNonLoopbackAndStopsOnCancel(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("runUI did not shut down cleanly after context cancel")
+	}
+}
+
+func TestRunScanCodexIdempotencyMinAgeSubagentAndClientReport(t *testing.T) {
+	base := t.TempDir()
+	vaultDir := filepath.Join(base, "vault")
+
+	// 1. Valid Codex rollout (old enough for --min-age)
+	validPath := filepath.Join(base, "rollout-valid.jsonl")
+	validLines := strings.Join([]string{
+		`{"type":"session_meta","payload":{"id":"codex-scan-1","cwd":"/home/demo/projects/acme-app","timestamp":"2026-12-23T08:00:00Z","source":"vscode"}}`,
+		`{"type":"event_msg","payload":{"type":"user_message","message":"以后 acme-app 的定时任务必须加互斥锁防重入，这是硬规范"}}`,
+		`{"type":"event_msg","payload":{"type":"agent_message","message":"已按要求为 acme-app 定时任务加上互斥锁并补齐并发单测。"}}`,
+	}, "\n")
+	if err := os.WriteFile(validPath, []byte(validLines), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	oldTime := time.Now().Add(-5 * time.Minute)
+	if err := os.Chtimes(validPath, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Active (just-modified) rollout should be skipped by --min-age 45s
+	activePath := filepath.Join(base, "rollout-active.jsonl")
+	activeLines := strings.Join([]string{
+		`{"type":"session_meta","payload":{"id":"codex-scan-active","cwd":"/home/demo/projects/acme-app","timestamp":"2026-12-23T09:00:00Z","source":"vscode"}}`,
+		`{"type":"event_msg","payload":{"type":"user_message","message":"正在流式输出的会话"}}`,
+		`{"type":"event_msg","payload":{"type":"agent_message","message":"处理中"}}`,
+	}, "\n")
+	if err := os.WriteFile(activePath, []byte(activeLines), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Guardian subagent rollout should be skipped as subagent
+	subPath := filepath.Join(base, "rollout-guardian.jsonl")
+	subLines := strings.Join([]string{
+		`{"type":"session_meta","payload":{"id":"codex-scan-sub","cwd":"/home/demo/projects/acme-app","timestamp":"2026-12-23T08:10:00Z","source":{"subagent":{"other":"guardian"}}}}`,
+		`{"type":"event_msg","payload":{"type":"user_message","message":"审核命令风险"}}`,
+		`{"type":"event_msg","payload":{"type":"agent_message","message":"允许执行"}}`,
+	}, "\n")
+	if err := os.WriteFile(subPath, []byte(subLines), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(subPath, oldTime, oldTime); err != nil {
+		t.Fatal(err)
+	}
+
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		resp := map[string]any{
+			"content": []map[string]string{
+				{
+					"type": "text",
+					"text": `{"action":"save","brief":"定时任务加互斥锁规范","items":[{"mode":"create","scope":"project","type":"rule","maturity":"confirmed","topic_key":"cron/mutex-lock","title":"定时任务必须加互斥锁防重入","conclusion":"acme-app 定时任务必须加互斥锁防重入","reason":"防止并发重复执行","excluded":"","quote":"定时任务必须加互斥锁防重入","tags":["cron"]}]}`,
+				},
+			},
+		}
+		_ = json.NewEncoder(w).Encode(resp)
+	}))
+	defer srv.Close()
+
+	t.Setenv("QMEMORY_LLM_PROTOCOL", "anthropic")
+	t.Setenv("QMEMORY_LLM_BASE_URL", srv.URL)
+	t.Setenv("QMEMORY_LLM_API_KEY", "test")
+	t.Setenv("QMEMORY_LLM_MODEL", "deepseek/deepseek-flash")
+
+	args := []string{
+		"--vault", vaultDir,
+		"--source", "codex",
+		"--since", "24h",
+		"--min-age", "45s",
+		"--file", validPath,
+		"--file", activePath,
+		"--file", subPath,
+	}
+
+	var buf1 bytes.Buffer
+	if err := runScanTo(context.Background(), args, &buf1); err != nil {
+		t.Fatalf("first runScanTo: %v", err)
+	}
+	var rep1 scanReport
+	if err := json.Unmarshal(buf1.Bytes(), &rep1); err != nil {
+		t.Fatalf("unmarshal scan report 1: %v\n%s", err, buf1.String())
+	}
+	if rep1.Processed != 1 || rep1.Created != 1 || rep1.SkippedActive != 1 || rep1.SkippedSub != 1 || rep1.ByClient["codex-wsl"] != 1 || rep1.ByProject["acme-app"] != 1 {
+		t.Fatalf("unexpected scan report 1: %+v", rep1)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("expected 1 LLM call, got %d", calls.Load())
+	}
+
+	// Second run must be strictly idempotent (0 LLM calls).
+	var buf2 bytes.Buffer
+	if err := runScanTo(context.Background(), args, &buf2); err != nil {
+		t.Fatalf("second runScanTo: %v", err)
+	}
+	var rep2 scanReport
+	if err := json.Unmarshal(buf2.Bytes(), &rep2); err != nil {
+		t.Fatalf("unmarshal scan report 2: %v", err)
+	}
+	if rep2.Processed != 0 || rep2.SkippedAlready != 1 || calls.Load() != 1 {
+		t.Fatalf("expected idempotent second scan, got %+v calls=%d", rep2, calls.Load())
+	}
+
+	// Report must include [分客户端活跃度] with codex-wsl.
+	var repBuf bytes.Buffer
+	if err := runReportTo([]string{"--vault", vaultDir, "--days", "1"}, &repBuf); err != nil {
+		t.Fatalf("runReportTo: %v", err)
+	}
+	if !strings.Contains(repBuf.String(), "[分客户端活跃度]") || !strings.Contains(repBuf.String(), "codex-wsl") {
+		t.Fatalf("expected report to include client breakdown for codex-wsl:\n%s", repBuf.String())
 	}
 }

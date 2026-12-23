@@ -243,3 +243,33 @@ func TestIsScratchPath(t *testing.T) {
 		}
 	}
 }
+
+func TestParseTranscriptSubagentSource(t *testing.T) {
+	for _, tt := range []struct {
+		name, source string
+		want         bool
+	}{
+		{"guardian", `{"subagent":"guardian"}`, true},
+		{"spawn", `{"subagent":{"thread_spawn":{"depth":1}}}`, true},
+		{"missing", `{}`, false},
+		{"plain", `"cli"`, false},
+		{"null", `{"subagent":null}`, false},
+		{"empty string", `{"subagent":" "}`, false},
+		{"empty object", `{"subagent":{}}`, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "rollout-demo.jsonl")
+			line := `{"type":"session_meta","payload":{"source":` + tt.source + `}}`
+			if err := os.WriteFile(path, []byte(line+"\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			record, err := ParseTranscript(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if record.IsSubagent != tt.want {
+				t.Errorf("IsSubagent = %t, want %t", record.IsSubagent, tt.want)
+			}
+		})
+	}
+}

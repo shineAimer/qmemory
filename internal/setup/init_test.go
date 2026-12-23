@@ -73,8 +73,15 @@ func TestInitDryRunApplyAndIdempotency(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(rawCodex), `model = "gpt-6.3-astra"`) || !strings.Contains(string(rawCodex), `[mcp_servers.qmemory]`) {
+	if !strings.Contains(string(rawCodex), `model = "gpt-6.3-astra"`) || !strings.Contains(string(rawCodex), `[mcp_servers.qmemory]`) || !strings.Contains(string(rawCodex), `"--client", "codex"`) {
 		t.Fatalf("unexpected codex config:\n%s", string(rawCodex))
+	}
+	rawCodexHooks, err := os.ReadFile(filepath.Join(home, ".codex", "hooks.json"))
+	if err != nil {
+		t.Fatalf("missing codex hooks.json: %v", err)
+	}
+	if !strings.Contains(string(rawCodexHooks), "/usr/local/bin/qmemory hook --async") {
+		t.Fatalf("unexpected codex hooks.json:\n%s", string(rawCodexHooks))
 	}
 
 	// 3. Re-running apply is strictly idempotent
@@ -116,5 +123,41 @@ func TestInitRefusesOverwriteUnexpectedHookShape(t *testing.T) {
 	after, _ := os.ReadFile(cfgPath)
 	if string(after) != orig {
 		t.Fatalf("original settings.json was mutated: %s", string(after))
+	}
+}
+
+func TestInitCodexAddsHooksWhenMCPAlreadyPresentAndRejectsBadHookShape(t *testing.T) {
+	home := t.TempDir()
+	codexDir := filepath.Join(home, ".codex")
+	if err := os.MkdirAll(codexDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(codexDir, "config.toml")
+	if err := os.WriteFile(cfgPath, []byte("[mcp_servers.qmemory]\ncommand = \"qmemory\"\nargs = [\"mcp\"]\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Existing MCP without hooks.json should configure hooks.json only.
+	res, err := Run(Options{HomeDir: home, BinaryPath: "/usr/local/bin/qmemory", Clients: []string{"codex"}, Apply: true})
+	if err != nil || len(res.Results) != 1 || res.Results[0].Status != "configured" {
+		t.Fatalf("expected configured hooks.json, got %+v err=%v", res, err)
+	}
+	hooksPath := filepath.Join(codexDir, "hooks.json")
+	rawHooks, err := os.ReadFile(hooksPath)
+	if err != nil || !strings.Contains(string(rawHooks), "/usr/local/bin/qmemory hook --async") {
+		t.Fatalf("unexpected codex hooks.json: %s err=%v", string(rawHooks), err)
+	}
+
+	// Non-array hooks.Stop must be rejected without clobbering.
+	badHooks := `{"hooks":{"Stop":{"legacy":"keep"}}}`
+	if err := os.WriteFile(hooksPath, []byte(badHooks), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	res2, err := Run(Options{HomeDir: home, BinaryPath: "/usr/local/bin/qmemory", Clients: []string{"codex"}, Apply: true})
+	if err != nil || len(res2.Results) != 1 || res2.Results[0].Status != "error" {
+		t.Fatalf("expected error on non-array codex Stop hook, got %+v err=%v", res2, err)
+	}
+	after, _ := os.ReadFile(hooksPath)
+	if string(after) != badHooks {
+		t.Fatalf("bad hooks.json was mutated: %s", string(after))
 	}
 }

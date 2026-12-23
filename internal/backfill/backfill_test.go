@@ -277,3 +277,23 @@ func TestIngestSingleSessionAtSupersedesByID(t *testing.T) {
 		t.Fatalf("cards %+v %v", cards, err)
 	}
 }
+
+func TestClientForTranscriptPath(t *testing.T) {
+	cases := []struct {
+		source string
+		path   string
+		want   string
+	}{
+		{"codex", "/home/alice/.codex/sessions/2026/12/23/rollout-1.jsonl", "codex-wsl"},
+		{"codex", "/mnt/c/Users/Alice/.codex/sessions/2026/12/23/rollout-2.jsonl", "codex-win"},
+		{"codex", `C:\Users\Alice\.codex\sessions\2026\12\23\rollout-3.jsonl`, "codex-win"},
+		{"antigravity", "/home/alice/.t3/userdata/providers/antigravity/brain/1/transcript.jsonl", "antigravity"},
+		{"claude", "/home/alice/.claude/projects/demo/a.jsonl", "claude"},
+		{"", "/tmp/x.jsonl", "unknown"},
+	}
+	for _, tc := range cases {
+		if got := ClientForTranscriptPath(tc.source, tc.path); got != tc.want {
+			t.Errorf("ClientForTranscriptPath(%q, %q) = %q, want %q", tc.source, tc.path, got, tc.want)
+		}
+	}
+}

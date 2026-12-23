@@ -20,6 +20,7 @@ func TestAppendRedactsAndLimitsText(t *testing.T) {
 	}
 	ev := Event{
 		Kind:       "mcp_search",
+		Client:     "<private>sample</private>\n" + strings.Repeat("甲", 45),
 		Project:    "proj-token=proj-secret\n",
 		SessionKey: "codex:sk-1234567890abcdefghij\r\n",
 		CardID:     "DEC-secret=card-secret",
@@ -56,7 +57,7 @@ func TestAppendRedactsAndLimitsText(t *testing.T) {
 	for _, field := range []struct {
 		value string
 		limit int
-	}{{got.Query, 120}, {got.Error, 200}} {
+	}{{got.Query, 120}, {got.Error, 200}, {got.Client, 40}} {
 		if !strings.HasPrefix(field.value, "[REDACTED] ") ||
 			strings.ContainsAny(field.value, "\r\n") ||
 			utf8.RuneCountInString(field.value) != field.limit {
@@ -177,5 +178,18 @@ func TestSummarize(t *testing.T) {
 		len(got.TopZeroHitQueries) != 1 || got.TopZeroHitQueries[0] != (Count{Value: "missing", Count: 2}) ||
 		len(got.RecentErrors) != 3 || got.RecentErrors[0].Error != "hook failed" {
 		t.Errorf("unexpected rankings or errors %+v", got)
+	}
+}
+
+func TestSummarizeByClient(t *testing.T) {
+	got := Summarize([]Event{
+		{Kind: "mcp_search", Client: " Demo ", SessionKey: "other:1", Hits: 1},
+		{Kind: "mcp_search", Client: " ", SessionKey: " DEMO :2"},
+		{Kind: "hook", SessionKey: "no-prefix", Created: 1},
+		{Kind: "hook", SessionKey: ":3", Created: 1},
+	}, 7)
+	if len(got.ByClient) != 2 || got.ByClient["demo"].MCP.HitRate != 0.5 ||
+		got.ByClient["unknown"].Hook.Created != 2 {
+		t.Errorf("unexpected client summary %+v", got.ByClient)
 	}
 }

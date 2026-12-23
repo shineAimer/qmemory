@@ -152,6 +152,10 @@ func (p *transcriptParser) metadata(row fields, session bool) {
 	if row.str("parentConversationId", "parent_thread_id", "parentThreadId") != "" {
 		p.record.IsSubagent = true
 	}
+	source := row.object("source")
+	if strings.TrimSpace(source.str("subagent")) != "" || len(source.object("subagent")) > 0 {
+		p.record.IsSubagent = true
+	}
 	if id := row.str("session_id", "sessionId", "conversationId"); id != "" {
 		p.record.SessionID = id
 	} else if session && row.str("id") != "" {

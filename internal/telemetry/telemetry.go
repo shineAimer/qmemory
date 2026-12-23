@@ -25,6 +25,7 @@ type Event struct {
 	TS            time.Time `json:"ts"`
 	Kind          string    `json:"kind"`
 	Project       string    `json:"project,omitempty"`
+	Client        string    `json:"client,omitempty"`
 	SessionKey    string    `json:"session_key,omitempty"`
 	Query         string    `json:"query,omitempty"`
 	CardID        string    `json:"card_id,omitempty"`
@@ -58,6 +59,19 @@ func cleanText(value string, limit int) string {
 		limit--
 	}
 	return value
+}
+
+// InferClient returns the client name, falling back to the session key prefix.
+func InferClient(ev Event) string {
+	if client := strings.ToLower(strings.TrimSpace(ev.Client)); client != "" {
+		return client
+	}
+	if prefix, _, ok := strings.Cut(ev.SessionKey, ":"); ok {
+		if client := strings.ToLower(strings.TrimSpace(prefix)); client != "" {
+			return client
+		}
+	}
+	return "unknown"
 }
 
 func lockTelemetry(path string, lockType int) (*os.File, error) {
@@ -96,6 +110,7 @@ func Append(vaultRoot string, ev Event) error {
 	if ev.TS.IsZero() {
 		ev.TS = time.Now().UTC()
 	}
+	ev.Client = cleanText(ev.Client, 40)
 	ev.Kind = cleanText(ev.Kind, 40)
 	ev.Project = cleanText(ev.Project, 80)
 	ev.SessionKey = cleanText(ev.SessionKey, 120)
@@ -222,6 +237,7 @@ type Summary struct {
 	MCP               MCPStats                `json:"mcp"`
 	Hook              HookStats               `json:"hook"`
 	ByProject         map[string]ProjectStats `json:"by_project"`
+	ByClient          map[string]ProjectStats `json:"by_client,omitempty"`
 	TopReadCards      []Count                 `json:"top_read_cards"`
 	TopZeroHitQueries []Count                 `json:"top_zero_hit_queries"`
 	RecentErrors      []Event                 `json:"recent_errors"`
@@ -315,12 +331,16 @@ func topCounts(counts map[string]int) []Count {
 
 // Summarize aggregates the supplied window and records its requested length in days.
 func Summarize(events []Event, days int) Summary {
-	result := Summary{Days: days, ByProject: make(map[string]ProjectStats), RecentErrors: []Event{}}
+	result := Summary{Days: days, ByProject: make(map[string]ProjectStats), ByClient: make(map[string]ProjectStats), RecentErrors: []Event{}}
 	var total ProjectStats
 	cards := make(map[string]int)
 	queries := make(map[string]int)
 	for _, ev := range events {
 		total.add(ev)
+		name := InferClient(ev)
+		client := result.ByClient[name]
+		client.add(ev)
+		result.ByClient[name] = client
 		if ev.Project != "" {
 			project := result.ByProject[ev.Project]
 			project.add(ev)
@@ -345,6 +365,10 @@ func Summarize(events []Event, days int) Summary {
 	for name, project := range result.ByProject {
 		project.finish()
 		result.ByProject[name] = project
+	}
+	for name, client := range result.ByClient {
+		client.finish()
+		result.ByClient[name] = client
 	}
 	result.TopReadCards = topCounts(cards)
 	result.TopZeroHitQueries = topCounts(queries)

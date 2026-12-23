@@ -52,13 +52,44 @@ type candidateSession struct {
 	rec         *ingest.SessionRecord
 }
 
+// ClientForTranscriptPath derives a normalized client telemetry label from source and transcript path.
+func ClientForTranscriptPath(source, path string) string {
+	src := strings.ToLower(strings.TrimSpace(source))
+	if src == "codex" {
+		norm := strings.ToLower(ingest.TranslateHostPath(path))
+		if len(norm) >= len("/mnt/c/users/") && strings.HasPrefix(norm, "/mnt/") &&
+			norm[5] >= 'a' && norm[5] <= 'z' && norm[6] == '/' && strings.HasPrefix(norm[7:], "users/") {
+			return "codex-win"
+		}
+		return "codex-wsl"
+	}
+	if src != "" {
+		return src
+	}
+	return "unknown"
+}
+
 // DiscoverDefaultPaths finds historical Codex (WSL + Windows), Antigravity, and Claude JSONL transcripts.
 func DiscoverDefaultPaths() []string {
+	return DiscoverPathsBySource("all")
+}
+
+// DiscoverPathsBySource finds transcript JSONL files for a single source ("codex", "claude", "antigravity") or "all".
+func DiscoverPathsBySource(source string) []string {
+	src := strings.ToLower(strings.TrimSpace(source))
+	if src == "" {
+		src = "all"
+	}
+	wantCodex := src == "all" || src == "codex"
+	wantClaude := src == "all" || src == "claude"
+	wantAgy := src == "all" || src == "antigravity"
+
 	home, _ := os.UserHomeDir()
-	var roots []struct {
+	type scanRoot struct {
 		dir    string
 		filter func(path string, name string) bool
 	}
+	var roots []scanRoot
 
 	isRollout := func(_ string, name string) bool {
 		return strings.HasPrefix(name, "rollout-") && strings.HasSuffix(name, ".jsonl")
@@ -71,51 +102,42 @@ func DiscoverDefaultPaths() []string {
 	}
 
 	if home != "" {
-		roots = append(roots,
-			struct {
-				dir    string
-				filter func(string, string) bool
-			}{filepath.Join(home, ".codex", "sessions"), isRollout},
-			struct {
-				dir    string
-				filter func(string, string) bool
-			}{filepath.Join(home, ".codex", "archived_sessions"), isRollout},
-			struct {
-				dir    string
-				filter func(string, string) bool
-			}{filepath.Join(home, ".claude", "projects"), isClaude},
-			struct {
-				dir    string
-				filter func(string, string) bool
-			}{filepath.Join(home, ".t3", "userdata", "providers", "antigravity"), isAgy},
-			struct {
-				dir    string
-				filter func(string, string) bool
-			}{filepath.Join(home, ".gemini"), isAgy},
-		)
+		if wantCodex {
+			roots = append(roots,
+				scanRoot{filepath.Join(home, ".codex", "sessions"), isRollout},
+				scanRoot{filepath.Join(home, ".codex", "archived_sessions"), isRollout},
+			)
+		}
+		if wantClaude {
+			roots = append(roots,
+				scanRoot{filepath.Join(home, ".claude", "projects"), isClaude},
+			)
+		}
+		if wantAgy {
+			roots = append(roots,
+				scanRoot{filepath.Join(home, ".t3", "userdata", "providers", "antigravity"), isAgy},
+				scanRoot{filepath.Join(home, ".gemini"), isAgy},
+			)
+		}
 	}
 
 	// Windows mounted user profiles (/mnt/c/Users/*/.codex), skipping shared/system profiles
-	if winUsers, err := os.ReadDir("/mnt/c/Users"); err == nil {
-		for _, u := range winUsers {
-			if !u.IsDir() {
-				continue
+	if wantCodex {
+		if winUsers, err := os.ReadDir("/mnt/c/Users"); err == nil {
+			for _, u := range winUsers {
+				if !u.IsDir() {
+					continue
+				}
+				switch strings.ToLower(u.Name()) {
+				case "public", "default", "default user", "all users":
+					continue
+				}
+				base := filepath.Join("/mnt/c/Users", u.Name())
+				roots = append(roots,
+					scanRoot{filepath.Join(base, ".codex", "sessions"), isRollout},
+					scanRoot{filepath.Join(base, ".codex", "archived_sessions"), isRollout},
+				)
 			}
-			switch strings.ToLower(u.Name()) {
-			case "public", "default", "default user", "all users":
-				continue
-			}
-			base := filepath.Join("/mnt/c/Users", u.Name())
-			roots = append(roots,
-				struct {
-					dir    string
-					filter func(string, string) bool
-				}{filepath.Join(base, ".codex", "sessions"), isRollout},
-				struct {
-					dir    string
-					filter func(string, string) bool
-				}{filepath.Join(base, ".codex", "archived_sessions"), isRollout},
-			)
 		}
 	}
 
