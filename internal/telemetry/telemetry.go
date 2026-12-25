@@ -61,13 +61,28 @@ func cleanText(value string, limit int) string {
 	return value
 }
 
+// NormalizeClient cleans a client name and resolves known aliases.
+func NormalizeClient(name string) string {
+	name = strings.ToLower(strings.TrimSpace(cleanText(name, 40)))
+	switch name {
+	case "antigravity-client":
+		return "antigravity"
+	case "claude":
+		return "claude-code"
+	case "codex-mcp-client":
+		return "codex"
+	default:
+		return name
+	}
+}
+
 // InferClient returns the client name, falling back to the session key prefix.
 func InferClient(ev Event) string {
-	if client := strings.ToLower(strings.TrimSpace(ev.Client)); client != "" {
+	if client := NormalizeClient(ev.Client); client != "" {
 		return client
 	}
 	if prefix, _, ok := strings.Cut(ev.SessionKey, ":"); ok {
-		if client := strings.ToLower(strings.TrimSpace(prefix)); client != "" {
+		if client := NormalizeClient(prefix); client != "" {
 			return client
 		}
 	}
@@ -110,7 +125,7 @@ func Append(vaultRoot string, ev Event) error {
 	if ev.TS.IsZero() {
 		ev.TS = time.Now().UTC()
 	}
-	ev.Client = cleanText(ev.Client, 40)
+	ev.Client = NormalizeClient(ev.Client)
 	ev.Kind = cleanText(ev.Kind, 40)
 	ev.Project = cleanText(ev.Project, 80)
 	ev.SessionKey = cleanText(ev.SessionKey, 120)

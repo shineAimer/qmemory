@@ -288,13 +288,84 @@ func TestClientForTranscriptPath(t *testing.T) {
 		{"codex", "/mnt/c/Users/Alice/.codex/sessions/2026/12/23/rollout-2.jsonl", "codex-win"},
 		{"codex", `C:\Users\Alice\.codex\sessions\2026\12\23\rollout-3.jsonl`, "codex-win"},
 		{"antigravity", "/home/alice/.t3/userdata/providers/antigravity/brain/1/transcript.jsonl", "antigravity"},
-		{"claude", "/home/alice/.claude/projects/demo/a.jsonl", "claude"},
+		{"claude", "/home/alice/.claude/projects/demo/a.jsonl", "claude-code"},
 		{"", "/tmp/x.jsonl", "unknown"},
 	}
 	for _, tc := range cases {
 		if got := ClientForTranscriptPath(tc.source, tc.path); got != tc.want {
 			t.Errorf("ClientForTranscriptPath(%q, %q) = %q, want %q", tc.source, tc.path, got, tc.want)
 		}
+	}
+}
+
+func TestParseSources(t *testing.T) {
+	cases := []struct {
+		in      string
+		want    string
+		wantErr bool
+	}{
+		{"", "all", false},
+		{"codex", "codex", false},
+		{"codex,claude", "codex,claude", false},
+		{" claude , codex , claude ", "claude,codex", false},
+		{"codex,all", "all", false},
+		{"all,bogus", "", true},
+		{"bogus", "", true},
+		{", ,", "", true},
+	}
+	for _, tc := range cases {
+		got, err := ParseSources(tc.in)
+		if (err != nil) != tc.wantErr {
+			t.Errorf("ParseSources(%q) err=%v, wantErr=%v", tc.in, err, tc.wantErr)
+			continue
+		}
+		if !tc.wantErr && strings.Join(got, ",") != tc.want {
+			t.Errorf("ParseSources(%q) = %q, want %q", tc.in, strings.Join(got, ","), tc.want)
+		}
+	}
+}
+
+func TestBackfillClaudeSubagentFlag(t *testing.T) {
+	base := t.TempDir()
+	v, err := store.OpenVault(filepath.Join(base, "vault"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer v.Close()
+
+	subPath := filepath.Join(base, "parent", "subagents", "child-1.jsonl")
+	if err := os.MkdirAll(filepath.Dir(subPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Join([]string{
+		`{"type":"user","sessionId":"cl-sub-1","cwd":"/home/demo/projects/acme-app","timestamp":"2026-12-24T08:00:00Z","message":{"role":"user","content":"子代理核验部署规范并记录结论"}}`,
+		`{"type":"assistant","sessionId":"cl-sub-1","cwd":"/home/demo/projects/acme-app","timestamp":"2026-12-24T08:00:10Z","message":{"role":"assistant","content":[{"type":"text","text":"核验通过，结论已确认。"}]}}`,
+	}, "\n")
+	if err := os.WriteFile(subPath, []byte(lines), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	repSkip, err := Run(context.Background(), v, nil, Options{
+		ExplicitFiles: []string{subPath},
+		DryRun:        true,
+	})
+	if err != nil {
+		t.Fatalf("dry-run default: %v", err)
+	}
+	if repSkip.SkippedSubagent != 1 || repSkip.MatchedProject["acme-app"] != 0 {
+		t.Fatalf("expected Claude subagent skipped by default, got %+v", repSkip)
+	}
+
+	repInc, err := Run(context.Background(), v, nil, Options{
+		ExplicitFiles:    []string{subPath},
+		IncludeSubagents: true,
+		DryRun:           true,
+	})
+	if err != nil {
+		t.Fatalf("dry-run include subagents: %v", err)
+	}
+	if repInc.SkippedSubagent != 0 || repInc.MatchedProject["acme-app"] != 1 {
+		t.Fatalf("expected Claude subagent included when IncludeSubagents=true, got %+v", repInc)
 	}
 }
 

@@ -55,10 +55,15 @@ func TestAppendRedactsAndLimitsText(t *testing.T) {
 		t.Errorf("unexpected newline in metadata fields: %+v", got)
 	}
 	for _, field := range []struct {
-		value string
-		limit int
-	}{{got.Query, 120}, {got.Error, 200}, {got.Client, 40}} {
-		if !strings.HasPrefix(field.value, "[REDACTED] ") ||
+		value  string
+		limit  int
+		prefix string
+	}{
+		{got.Query, 120, "[REDACTED] "},
+		{got.Error, 200, "[REDACTED] "},
+		{got.Client, 40, "[redacted] "},
+	} {
+		if !strings.HasPrefix(field.value, field.prefix) ||
 			strings.ContainsAny(field.value, "\r\n") ||
 			utf8.RuneCountInString(field.value) != field.limit {
 			t.Errorf("unexpected cleaned text %q", field.value)
@@ -178,6 +183,69 @@ func TestSummarize(t *testing.T) {
 		len(got.TopZeroHitQueries) != 1 || got.TopZeroHitQueries[0] != (Count{Value: "missing", Count: 2}) ||
 		len(got.RecentErrors) != 3 || got.RecentErrors[0].Error != "hook failed" {
 		t.Errorf("unexpected rankings or errors %+v", got)
+	}
+}
+
+func TestNormalizeClient(t *testing.T) {
+	for _, tc := range []struct{ name, want string }{
+		{" Antigravity-Client ", "antigravity"},
+		{"CLAUDE", "claude-code"},
+		{"Codex-MCP-Client", "codex"},
+		{"antigravity", "antigravity"},
+		{"claude-code", "claude-code"},
+		{"codex", "codex"},
+		{"codex-win", "codex-win"},
+		{"codex-wsl", "codex-wsl"},
+		{" \t ", ""},
+	} {
+		if got := NormalizeClient(tc.name); got != tc.want {
+			t.Errorf("NormalizeClient(%q) = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestAppendNormalizesClient(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "vault")
+	if err := Append(root, Event{Kind: "recall", Client: " Codex-MCP-Client "}); err != nil {
+		t.Fatal(err)
+	}
+	events, err := ReadWindow(root, time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 1 || events[0].Client != "codex" {
+		t.Fatalf("expected one event with client codex, got %+v", events)
+	}
+}
+
+func TestSummarizeMergesClientAliases(t *testing.T) {
+	got := Summarize([]Event{
+		{Kind: "recall", Client: "antigravity-client"},
+		{Kind: "recall", Client: "antigravity"},
+		{Kind: "recall", Client: "claude"},
+		{Kind: "recall", Client: "claude-code"},
+		{Kind: "recall", Client: "codex-mcp-client"},
+		{Kind: "recall", Client: "codex"},
+		{Kind: "recall", Client: "codex-win"},
+		{Kind: "recall", Client: "codex-wsl"},
+		{Kind: "recall", Client: " ", SessionKey: " ANTIGRAVITY-CLIENT :1"},
+		{Kind: "recall", SessionKey: "CLAUDE:2"},
+		{Kind: "recall", SessionKey: "CODEX-MCP-CLIENT:3"},
+	}, 7)
+	want := map[string]int{
+		"antigravity": 3,
+		"claude-code": 3,
+		"codex":       3,
+		"codex-win":   1,
+		"codex-wsl":   1,
+	}
+	if len(got.ByClient) != len(want) {
+		t.Fatalf("got %d client groups, want %d: %+v", len(got.ByClient), len(want), got.ByClient)
+	}
+	for client, prompts := range want {
+		if count := got.ByClient[client].Recall.Prompts; count != prompts {
+			t.Errorf("ByClient[%q] recall prompts = %d, want %d", client, count, prompts)
+		}
 	}
 }
 

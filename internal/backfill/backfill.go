@@ -63,10 +63,50 @@ func ClientForTranscriptPath(source, path string) string {
 		}
 		return "codex-wsl"
 	}
+	if src == "claude" {
+		return "claude-code"
+	}
 	if src != "" {
 		return src
 	}
 	return "unknown"
+}
+
+// ParseSources validates and normalizes a comma-separated transcript source list
+// ("codex", "claude", "antigravity", or "all"). Empty input returns ["all"].
+func ParseSources(raw string) ([]string, error) {
+	trimmed := strings.ToLower(strings.TrimSpace(raw))
+	if trimmed == "" {
+		return []string{"all"}, nil
+	}
+	parts := strings.Split(trimmed, ",")
+	seen := make(map[string]bool, len(parts))
+	out := make([]string, 0, len(parts))
+	hasAll := false
+	for _, part := range parts {
+		tok := strings.TrimSpace(part)
+		if tok == "" {
+			continue
+		}
+		switch tok {
+		case "codex", "claude", "antigravity":
+			if !seen[tok] {
+				seen[tok] = true
+				out = append(out, tok)
+			}
+		case "all":
+			hasAll = true
+		default:
+			return nil, fmt.Errorf("unsupported --source %q (supported: codex, claude, antigravity, all, or comma-separated)", tok)
+		}
+	}
+	if hasAll {
+		return []string{"all"}, nil
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("unsupported --source %q (supported: codex, claude, antigravity, all, or comma-separated)", raw)
+	}
+	return out, nil
 }
 
 // DiscoverDefaultPaths finds historical Codex (WSL + Windows), Antigravity, and Claude JSONL transcripts.
@@ -74,15 +114,26 @@ func DiscoverDefaultPaths() []string {
 	return DiscoverPathsBySource("all")
 }
 
-// DiscoverPathsBySource finds transcript JSONL files for a single source ("codex", "claude", "antigravity") or "all".
+// DiscoverPathsBySource finds transcript JSONL files for one or more comma-separated sources
+// ("codex", "claude", "antigravity") or "all".
 func DiscoverPathsBySource(source string) []string {
-	src := strings.ToLower(strings.TrimSpace(source))
-	if src == "" {
-		src = "all"
+	sources, err := ParseSources(source)
+	if err != nil {
+		return nil
 	}
-	wantCodex := src == "all" || src == "codex"
-	wantClaude := src == "all" || src == "claude"
-	wantAgy := src == "all" || src == "antigravity"
+	wantCodex, wantClaude, wantAgy := false, false, false
+	for _, s := range sources {
+		switch s {
+		case "all":
+			wantCodex, wantClaude, wantAgy = true, true, true
+		case "codex":
+			wantCodex = true
+		case "claude":
+			wantClaude = true
+		case "antigravity":
+			wantAgy = true
+		}
+	}
 
 	home, _ := os.UserHomeDir()
 	type scanRoot struct {

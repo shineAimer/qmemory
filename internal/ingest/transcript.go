@@ -76,6 +76,9 @@ func ParseTranscript(path string) (*SessionRecord, error) {
 
 	name := filepath.Base(path)
 	record := &SessionRecord{SessionID: strings.TrimSuffix(name, filepath.Ext(name))}
+	if strings.HasPrefix(name, "agent-") || strings.Contains(filepath.ToSlash(path), "/subagents/") {
+		record.IsSubagent = true
+	}
 	switch {
 	case strings.HasPrefix(name, "rollout-"):
 		record.Source = "codex"

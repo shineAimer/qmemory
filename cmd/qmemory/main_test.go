@@ -669,6 +669,58 @@ func TestRunScanCodexIdempotencyMinAgeSubagentAndClientReport(t *testing.T) {
 	}
 }
 
+func TestRunScanMultiSourceAndClaude(t *testing.T) {
+	base := t.TempDir()
+	vaultDir := filepath.Join(base, "vault")
+
+	claudePath := filepath.Join(base, "claude-session.jsonl")
+	claudeLines := strings.Join([]string{
+		`{"type":"user","sessionId":"cl-1","cwd":"/home/demo/projects/acme-app","timestamp":"2026-12-24T08:00:00Z","message":{"role":"user","content":"新仓库改名后必须先确认历史红线再动手"}}`,
+		`{"type":"assistant","sessionId":"cl-1","cwd":"/home/demo/projects/acme-app","timestamp":"2026-12-24T08:01:00Z","message":{"role":"assistant","content":[{"type":"text","text":"已确认并落盘红线规则。"}]}}`,
+	}, "\n")
+	if err := os.WriteFile(claudePath, []byte(claudeLines), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	subPath := filepath.Join(base, "claude-sub.jsonl")
+	subLines := strings.Join([]string{
+		`{"type":"user","isSidechain":true,"sessionId":"cl-sub","cwd":"/home/demo/projects/acme-app","timestamp":"2026-12-24T08:02:00Z","message":{"role":"user","content":"子代理检查"}}`,
+		`{"type":"assistant","isSidechain":true,"sessionId":"cl-sub","cwd":"/home/demo/projects/acme-app","timestamp":"2026-12-24T08:02:05Z","message":{"role":"assistant","content":[{"type":"text","text":"检查完成"}]}}`,
+	}, "\n")
+	if err := os.WriteFile(subPath, []byte(subLines), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	oldTime := time.Now().Add(-5 * time.Minute)
+	_ = os.Chtimes(claudePath, oldTime, oldTime)
+	_ = os.Chtimes(subPath, oldTime, oldTime)
+
+	// Invalid multi-source must fail cleanly.
+	var errBuf bytes.Buffer
+	if err := runScanTo(context.Background(), []string{"--vault", vaultDir, "--source", "codex,bogus", "--dry-run"}, &errBuf); err == nil {
+		t.Fatal("expected error for invalid --source codex,bogus")
+	}
+
+	var buf bytes.Buffer
+	if err := runScanTo(context.Background(), []string{
+		"--vault", vaultDir,
+		"--source", "codex,claude",
+		"--since", "24h",
+		"--min-age", "45s",
+		"--dry-run",
+		"--file", claudePath,
+		"--file", subPath,
+	}, &buf); err != nil {
+		t.Fatalf("runScanTo multi-source: %v", err)
+	}
+	var rep scanReport
+	if err := json.Unmarshal(buf.Bytes(), &rep); err != nil {
+		t.Fatalf("unmarshal: %v\n%s", err, buf.String())
+	}
+	if rep.Source != "codex,claude" || rep.Matched != 1 || rep.SkippedSub != 1 || rep.ByClient["claude-code"] != 1 {
+		t.Fatalf("unexpected multi-source report: %+v", rep)
+	}
+}
+
 func TestRunRecallCLIAndHookMode(t *testing.T) {
 	base := t.TempDir()
 	vaultDir := filepath.Join(base, "vault")

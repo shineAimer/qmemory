@@ -801,7 +801,7 @@ func runScan(ctx context.Context, args []string) error {
 func runScanTo(ctx context.Context, args []string, out io.Writer) error {
 	fs := flag.NewFlagSet("scan", flag.ContinueOnError)
 	vaultDir := fs.String("vault", "", "Vault directory")
-	source := fs.String("source", "codex", "Transcript source to scan: codex|claude|antigravity|all")
+	source := fs.String("source", "codex", "Transcript source(s) to scan: codex|claude|antigravity|all or comma-separated (e.g. codex,claude)")
 	since := fs.Duration("since", 24*time.Hour, "Only inspect transcript files modified within this window (0 = no upper age limit)")
 	minAge := fs.Duration("min-age", 45*time.Second, "Skip files modified more recently than this quiet window so active turns finish writing")
 	projectFilter := fs.String("project", "", "Optional project slug filter")
@@ -814,14 +814,14 @@ func runScanTo(ctx context.Context, args []string, out io.Writer) error {
 	}
 
 	src := strings.ToLower(strings.TrimSpace(*source))
-	switch src {
-	case "", "codex", "claude", "antigravity", "all":
-		if src == "" {
-			src = "codex"
-		}
-	default:
-		return fmt.Errorf("unsupported --source %q (supported: codex, claude, antigravity, all)", src)
+	if src == "" {
+		src = "codex"
 	}
+	sources, err := backfill.ParseSources(src)
+	if err != nil {
+		return err
+	}
+	src = strings.Join(sources, ",")
 
 	vault, err := openDefaultVault(*vaultDir)
 	if err != nil {

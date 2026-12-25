@@ -273,3 +273,32 @@ func TestParseTranscriptSubagentSource(t *testing.T) {
 		})
 	}
 }
+
+func TestParseTranscriptClaudeSubagentPaths(t *testing.T) {
+	base := t.TempDir()
+	line := `{"type":"user","sessionId":"s1","cwd":"/home/demo/projects/acme-app","message":{"role":"user","content":"hello"}}` + "\n"
+	cases := []struct {
+		rel  string
+		want bool
+	}{
+		{"main-session.jsonl", false},
+		{"agent-1234.jsonl", true},
+		{filepath.Join("parent-session", "subagents", "child-1.jsonl"), true},
+	}
+	for _, tc := range cases {
+		full := filepath.Join(base, tc.rel)
+		if err := os.MkdirAll(filepath.Dir(full), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(line), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		rec, err := ParseTranscript(full)
+		if err != nil {
+			t.Fatalf("ParseTranscript(%q): %v", tc.rel, err)
+		}
+		if rec.IsSubagent != tc.want {
+			t.Errorf("ParseTranscript(%q).IsSubagent = %t, want %t", tc.rel, rec.IsSubagent, tc.want)
+		}
+	}
+}
